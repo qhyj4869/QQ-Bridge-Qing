@@ -74,11 +74,22 @@ const LOCAL_EXECUTION_TOOLS = [
   'dev_mode_set', 'dev_mode_status', 'dev_mode_subagent',
   // 0.2.0 新增对账
   'list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource',
-  'subagent_codex', 'subagent_claude_code',
   'spawn_teammate', 'team_task_create', 'team_task_get', 'team_task_list', 'team_task_update',
   'plugin_manager',
   'schedule_create', 'schedule_list', 'schedule_update', 'schedule_delete',
+  // 0.2.1 新增对账（2026-10-22）：working_directory 由 dsh-base 默认挂载（全局层继承），
+  // terminal 一族 = shell，session_* 能跨会话读事件正文，plugin_market = 装载权。
+  'working_directory',
+  'terminal_open', 'terminal_send', 'terminal_read', 'terminal_signal', 'terminal_close', 'terminal_list',
+  'session_search', 'session_trace', 'session_event_read', 'session_event_search', 'session_event_trace',
+  'plugin_market', 'create_worktree', 'wait_agent',
+  // 按需安装的可选组合包才注册的名字：0.2.1 起默认不存在，但一旦装上就要挡，
+  // 所以仍在名单里；对账时按「可选项」处理（见下方 OPTIONAL_BUNDLE_TOOLS）。
+  'subagent_codex', 'subagent_claude_code',
 ];
+
+/** 0.2.1 起 Codex / Claude Code 改为按需安装：这组名字默认扫不到，不算拼错假名。 */
+const OPTIONAL_BUNDLE_TOOLS = new Set(['subagent_codex', 'subagent_claude_code']);
 
 /**
  * 工具名 → 真实存在与否。抽取实现在 `scripts/dsh-tool-names.mjs`（唯一实现，
@@ -92,7 +103,20 @@ const LOCAL_EXECUTION_TOOLS = [
  * 现在只保留一条实现，两边不可能再漂移。
  */
 function collectDshToolNames() {
-  const { names } = collectDshToolNamesShared();
+  let shared;
+  try {
+    shared = collectDshToolNamesShared();
+  } catch (err) {
+    // 没装 DSH（干净 clone / CI）不是"测试失败"，是"前提不满足"：走到下面调用方
+    // 已有的 null ⇒ 跳过 分支，而不是让整个套件变红。装了 DSH 的机器（含作者本机）
+    // 仍然会真的跑这条 L7 断言——跳过时会打印原因，不会静默当作通过。
+    if (err?.code === 'DSH_MODULES_NOT_FOUND') {
+      console.log('  ⏭  ' + String(err.message).split('\n')[0]);
+      return null;
+    }
+    throw err;
+  }
+  const { names } = shared;
   return names.size === 0 ? null : new Set(names.keys());
 }
 /** 允许出现在名单里、但不属于"本地执行"语义的名字（开发/注入器）。 */
@@ -209,7 +233,7 @@ test('守卫名单里的每个名字都是 DSH 真实注册的工具（防拼错
     const { dir } = readPreset(id);
     const mod = await import(pathToFileURL(path.join(dir, 'qq-tool-restrict.mjs')).href);
     const fabricated = mod.RESTRICTED_TOOL_NAMES
-      .filter((n) => !DEV_TOOL_PREFIX.test(n) && !dshNames.has(n));
+      .filter((n) => !DEV_TOOL_PREFIX.test(n) && !OPTIONAL_BUNDLE_TOOLS.has(n) && !dshNames.has(n));
     assert.deepEqual(fabricated, [],
       `${id}: 以下名字在 DSH 已安装的工具包里找不到 ⇒ restrict 会抛错并被吞掉，`
       + `限制静默失效：${fabricated.join(', ')}`);

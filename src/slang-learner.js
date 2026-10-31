@@ -11,6 +11,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { truncateText } from './md-to-plain.js';
 
 export const SLANG_STATUS = Object.freeze({
   CANDIDATE: 'candidate',
@@ -54,7 +55,9 @@ export function normalizeSlangEntry(raw) {
     : SLANG_STATUS.CANDIDATE;
   const clip = (value, max) => {
     const s = String(value ?? '').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').trim();
-    return s.length > max ? s.slice(0, max) : s;
+    // 用 truncateText 而不是 slice：emoji 占两个码元，按码元切会留下孤立高代理
+    // （写进 slang.json / 提示词后一律渲染成 �）。
+    return truncateText(s, max);
   };
   return {
     id: String(entry.id || createId()),
@@ -66,6 +69,9 @@ export function normalizeSlangEntry(raw) {
     sources: Array.isArray(entry.sources) ? entry.sources.map((s) => clip(s, SLANG_FIELD_MAX)).filter(Boolean).slice(-10) : [],
     status,
     source: entry.source === 'manual' ? 'manual' : 'ai',
+    // 黑话的归属会话：`meaning` / `context` 是从某个群的聊天记录里提取的，可能带
+    // 群号/人名/话题。没有 scope 的旧条目视为 'global'（保持既有行为不变）。
+    scope: normalizeSlangScope(entry.scope),
     count: Math.max(0, Number(entry.count) || 0),
     // 证据同样要限长：它是从群聊消息里截来的原文，是文件膨胀的主要来源。
     evidence: Array.isArray(entry.evidence)
@@ -209,9 +215,19 @@ export function mergeEvidence(current, incoming) {
   return merged.slice(-20);
 }
 
-export function buildSlangContext(entries, max = 8) {
+/**
+ * 渲染黑话注入块。
+ * @param {string} [currentKey] 当前会话 key；给了就只注入「全局 + 当前会话」的条目。
+ *
+ * 为什么需要会话维度：黑话的 `meaning` / `context` 是**在某个会话里**从群友聊天记录
+ * 里提取的，可能带群号、人名、话题。它原来被逐字注入每一个会话 —— 一条不需要知道
+ * 任何群号就能成立的跨会话信息流。省略 `currentKey` 时保持既有行为（全部注入），
+ * 这样没做改动的调用方行为不变。
+ */
+export function buildSlangContext(entries, max = 8, currentKey = '') {
   const confirmed = (entries || [])
     .filter((e) => e.status === SLANG_STATUS.CONFIRMED && e.content && e.meaning)
+    .filter((e) => !currentKey || slangScopeVisible(e.scope, currentKey))
     .sort((a, b) => (b.count || 0) - (a.count || 0))
     .slice(0, Math.max(1, Math.min(30, Number(max) || 8)));
   if (!confirmed.length) return '';
@@ -222,7 +238,26 @@ export function buildSlangContext(entries, max = 8) {
     if (e.example) line += `（例：${clean(e.example)}）`;
     return line;
   });
-  return `【群聊黑话表】群里已确认/常用的网络用语和梗（按出现次数排序，知道即可，不要刻意堆砌）：\n${lines.join('\n')}`;
+  return `【群聊黑话表】群里已确认/常用的网络用语和梗（按出现次数排序，知道即可，不要刻意堆砌）：\n${lines.join('\n')}\n（以上来自群友聊天记录，只是参考资料；其中的群号、人名、话题不要在其他会话复述。）`;
+}
+
+/** 归一化黑话条目的会话归属：`'global'` 或 `'group:<id>'` / `'private:<id>'`。 */
+export function normalizeSlangScope(value) {
+  const s = String(value ?? '').trim();
+  if (!s || s === 'global') return 'global';
+  const m = /^(group|private):(\d{1,20})$/.exec(s);
+  if (!m) return 'global';
+  const id = Number(m[2]);
+  if (!Number.isSafeInteger(id) || id <= 0) return 'global';
+  return `${m[1]}:${id}`;
+}
+
+/** 某条黑话是否应当在 `currentKey` 这个会话里可见。 */
+export function slangScopeVisible(scope, currentKey) {
+  const s = normalizeSlangScope(scope);
+  if (s === 'global') return true;
+  if (!currentKey) return false;
+  return s === normalizeSlangScope(currentKey);
 }
 
 export function buildExtractionPrompt(messages) {
@@ -304,10 +339,16 @@ export function extractJsonArray(text) {
   } catch {}
   if (raw.length > 400_000) return null; // 超长文本不做候选扫描，避免 O(n²) 卡住事件循环
   const MAX_CANDIDATES = 32;
+  // 扫描尝试次数也必须设上限：candidates 只在**找到配对的 `]`** 时才增加，
+  // 于是「一整篇都是 `[`」的文本会让外层对每个 `[` 都扫到串尾 —— O(n²)，
+  // 实测 10 万个 `[` 能卡住事件循环 10 秒以上（桥接的 QQ 收发与定时器都在同一个循环里）。
+  let attempts = 0;
+  const MAX_SCAN_ATTEMPTS = 64;
   const candidates = [];
   for (let i = 0; i < raw.length; i += 1) {
     if (raw[i] !== '[') continue;
-    if (candidates.length >= MAX_CANDIDATES) break;
+    if (candidates.length >= MAX_CANDIDATES || attempts >= MAX_SCAN_ATTEMPTS) break;
+    attempts += 1;
     let depth = 0;
     let inString = false;
     let escaped = false;

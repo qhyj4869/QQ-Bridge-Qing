@@ -10,7 +10,9 @@
     "allowRemote": false
   },
   "role": {
-    "maxInjectChars": 6000
+    "maxInjectChars": 6000,
+    "injectEveryNWakes": 4,
+    "injectDedupeWindowMs": 8000
   },
   "snowluma": {
     "wsUrl": "ws://127.0.0.1:3001",
@@ -110,6 +112,9 @@
     "autoReplyCheckMs": 30000,
     "agentPreset": "qq-chat-v2",
     "provideRecommendations": true,
+    "privacy": {
+      "exposeUserId": false
+    },
     "tools": {
       "getPrompt": true,
       "getUnread": true,
@@ -146,6 +151,8 @@
       "defaultMode": "diving",
       "preSleepWaitEnabled": true,
       "preSleepWaitMs": 300000,
+      "staleChatMinutes": 10,
+      "staleSilentMinutes": 120,
       "recommendedDefaultInfinite": true,
       "sleepMinMs": 60000,
       "sleepMaxMs": 0,
@@ -249,6 +256,29 @@
       "wakeMessageLimit": 12,
       "wakeRecentLimit": 4,
       "wakeMaxChars": 6000
+    },
+    "initialPromptMaxChars": 2000,
+    "media": {
+      "maxBytes": 8388608,
+      "maxPixels": 64000000,
+      "maxCount": 5,
+      "normalize": true,
+      "maxModelBytes": 1048576,
+      "maxLongEdge": 1280,
+      "gifFrames": 6,
+      "gifTile": 240,
+      "normalizeTimeoutMs": 25000
     }
+  },
+  "webSearch": {
+    "provider": "auto",
+    "apiKey": "",
+    "apiKeyEnv": "DEEPSEEK_API_KEY",
+    "baseURL": "",
+    "model": "deepseek-v4-flash",
+    "maxUses": 5,
+    "maxTokens": 4096,
+    "maxResults": 8,
+    "timeoutMs": 35000
   }
 }
