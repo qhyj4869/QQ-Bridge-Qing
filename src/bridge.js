@@ -2023,7 +2023,7 @@ async function main() {
 
     const promptText = buildExtractionPrompt(messages);
     try {
-      const accepted = await api.sessions.prompt({ sessionId, mode: 'queue', content: [{ type: 'text', text: promptText }] });
+      const accepted = await promptWithBusyRetry({ sessionId, mode: 'queue', content: [{ type: 'text', text: promptText }] }, `slang-extract:${key}`);
       if (!accepted.result.ok) {
         log(`黑话提取被拒 (${key}): ${accepted.result.error.code}: ${accepted.result.error.message}`);
         return;
@@ -2086,7 +2086,7 @@ async function main() {
     }
     const promptText = buildResearchPrompt(targets);
     try {
-      const accepted = await api.sessions.prompt({ sessionId, mode: 'queue', content: [{ type: 'text', text: promptText }] });
+      const accepted = await promptWithBusyRetry({ sessionId, mode: 'queue', content: [{ type: 'text', text: promptText }] }, `slang-research:${key}`);
       if (!accepted.result.ok) {
         log(`黑话研究被拒: ${accepted.result.error.code}: ${accepted.result.error.message}`);
         return;
@@ -2247,6 +2247,36 @@ async function main() {
       if (!/not.?found|unknown|unsupported|404|invalid server-response/i.test(message)) throw error;
       return api.callUnary('session.models', {});
     }
+  }
+  // 模型思考强度能力缓存：key = `${provider}/${model}`，TTL 内复用，避免每次 selectModel 前都拉一遍目录。
+  // 返回 { supported, efforts, defaultEffort }；目录不可用或模型未知时返回 null（能力未知）。
+  const MODEL_REASONING_CACHE_MS = 60_000;
+  let modelReasoningCache = { key: '', at: 0, value: null };
+  async function resolveModelReasoning(provider, model) {
+    const key = `${provider}/${model}`;
+    if (modelReasoningCache.key === key && Date.now() - modelReasoningCache.at < MODEL_REASONING_CACHE_MS) {
+      return modelReasoningCache.value;
+    }
+    let catalog;
+    try {
+      catalog = unwrap(await withTimeout(fetchModelCatalog(), 3000, 'session/modelCatalog'), 'session.modelCatalog');
+    } catch (error) {
+      const reason = String(error?.message ?? error);
+      if (!modelCatalogErrorLogged.has(reason)) {
+        modelCatalogErrorLogged.add(reason);
+        log(`读取 DSH 模型能力失败，思考强度按「未知」处理：${reason}`);
+      }
+      return null;
+    }
+    const group = (catalog?.groups ?? []).find((g) => g?.id === provider);
+    const entry = (group?.models ?? []).find((m) => m?.id === model);
+    const reasoning = entry?.reasoning;
+    const efforts = Array.isArray(reasoning?.efforts)
+      ? reasoning.efforts.map((e) => String(e?.id ?? '')).filter(Boolean)
+      : [];
+    const value = { supported: efforts.length > 0, efforts, defaultEffort: reasoning?.defaultEffort ?? null };
+    modelReasoningCache = { key, at: Date.now(), value };
+    return value;
   }
   const collectors = new Map(); // sessionId -> turn collector
   const sendToolSucceededSessions = new Set(); // sessionId：当前 turn 内 MCP 发送类工具至少成功一次
@@ -3140,8 +3170,16 @@ async function main() {
         const origin = req.headers['origin'];
         if (origin) {
           let originHost = '';
-          try { originHost = new URL(String(origin)).host; } catch {}
-          if (![`127.0.0.1:${boundPort}`, `localhost:${boundPort}`, `[::1]:${boundPort}`].includes(originHost)) {
+          try { originHost = new URL(String(origin)).host.toLowerCase(); } catch {}
+          // 反向代理场景（部署侧 nginx 把 /api/ 转到本端口，并把 Host 改写成 127.0.0.1:<port>，
+          // 因此能过上面的 Host 校验）：浏览器发来的 Origin 仍是外部站点地址，只比对回环会把
+          // 合法的控制台写请求误判成跨站。这里额外接受代理写入的 X-Forwarded-Host
+          // （nginx: proxy_set_header X-Forwarded-Host $http_host）。该头由代理设置、浏览器
+          // 无法伪造，所以真正来自其它站点的请求仍会被拒绝。
+          const forwardedHost = String(req.headers['x-forwarded-host'] ?? '').split(',')[0].trim().toLowerCase();
+          const allowedOriginHosts = [`127.0.0.1:${boundPort}`, `localhost:${boundPort}`, `[::1]:${boundPort}`];
+          if (forwardedHost) allowedOriginHosts.push(forwardedHost);
+          if (!allowedOriginHosts.includes(originHost)) {
             sendJson({ ok: false, error: '跨站请求被拒绝' }, 403);
             return;
           }
@@ -7531,11 +7569,33 @@ async function main() {
     if (modelAppliedSessions.get(sessionId) === modelSelectionEpoch) return 'applied';
     const provider = String(cfg.dsh?.provider || 'deepseek-official');
     const model = String(cfg.dsh?.model || 'deepseek-flash');
-    const effort = String(cfg.dsh?.reasoningEffort || REASONING_EFFORT_DEFAULT);
+    const configuredEffort = String(cfg.dsh?.reasoningEffort || REASONING_EFFORT_DEFAULT);
+    // 思考强度不是每个模型都支持（如 xinjiang/Qwen3.8-Flash-Next 未声明任何 reasoningEfforts）。
+    // 对不支持的模型**必须省略**该参数：DSH 会以 UNSUPPORTED_REASONING_EFFORT 拒绝整次 selectModel，
+    // 会话因此退回 DSH 全局默认模型，随后连回合都报错（QQ 侧表现为「⚠️ agent 处理出错」）。
+    // 能力未知（目录拉取失败）时先按配置尝试，遇 UNSUPPORTED 再退化为不带参数重试。
+    // 注意用 undefined 而不是 null——null 会被 DSH 当成「显式传了一个无效档位」同样拒绝。
+    const capability = await resolveModelReasoning(provider, model).catch(() => null);
+    let effort;
+    if (!capability) effort = configuredEffort;
+    else if (!capability.supported) effort = undefined;
+    else effort = capability.efforts.includes(configuredEffort) ? configuredEffort : (capability.defaultEffort ?? undefined);
     let lastError = null;
     for (let attempt = 1; attempt <= 2; attempt += 1) {
       try {
-        const result = unwrap(await api.sessions.selectModel({ sessionId, provider, model, reasoningEffort: effort }), 'session.selectModel');
+        const payload = { sessionId, provider, model };
+        if (effort !== undefined) payload.reasoningEffort = effort;
+        let result;
+        try {
+          result = unwrap(await api.sessions.selectModel(payload), 'session.selectModel');
+        } catch (error) {
+          // 能力未知却恰好带上了模型不支持的档位：去掉参数再试一次，而不是让整个会话失败。
+          if (effort !== undefined && /does not support reasoning effort/i.test(String(error?.message ?? error))) {
+            result = unwrap(await api.sessions.selectModel({ sessionId, provider, model }), 'session.selectModel');
+          } else {
+            throw error;
+          }
+        }
         modelAppliedSessions.set(sessionId, modelSelectionEpoch);
         log(`已设置会话模型 ${sessionId} -> ${result.selected.provider}/${result.selected.model} (${result.selected.reasoningEffort ?? '默认'})`);
         return 'applied';
@@ -8392,6 +8452,66 @@ async function main() {
     return p;
   }
 
+  // ── agent-busy 重试包装 ────────────────────────────────────────────────
+  // DSH 把 agent.steer()/agent.followup() 抛出的任何异常都兜底包成
+  // `agent-busy: prompt rejected`（真正的底层原因藏在 error.details.reason 里，
+  // 见 dsh-host-apiproxy 的 prompt 分支）。其中绝大多数是「上一回合尚未让出 /
+  // 驱动仍在运行」的瞬时状态：被拒的 prompt 从未进入 inbox，因此重投不会重复，
+  // 这里用指数退避重试，而不是把失败直接抛给 QQ 群（旧行为会刷出「⚠️ 消息未被接受」）。
+  const PROMPT_BUSY_MAX_RETRIES = 4;
+  const PROMPT_BUSY_BASE_DELAY_MS = 1500;
+  async function promptWithBusyRetry(payload, label = '') {
+    let accepted = null;
+    for (let attempt = 0; attempt <= PROMPT_BUSY_MAX_RETRIES; attempt += 1) {
+      accepted = await api.sessions.prompt(payload);
+      if (accepted?.result?.ok) return accepted;
+      const err = accepted?.result?.error ?? {};
+      if (err.code !== 'agent-busy') return accepted;
+      const reason = err.details?.reason ?? err.message ?? '';
+      if (attempt === PROMPT_BUSY_MAX_RETRIES) {
+        log(`agent-busy 重试 ${PROMPT_BUSY_MAX_RETRIES} 次后仍被拒 (${label})：${reason}`);
+        return accepted;
+      }
+      const delay = PROMPT_BUSY_BASE_DELAY_MS * 2 ** attempt;
+      log(`agent-busy，${delay}ms 后重试 (${label}，第 ${attempt + 1}/${PROMPT_BUSY_MAX_RETRIES} 次)：${reason}`);
+      await sleep(delay);
+    }
+    return accepted;
+  }
+
+  // ── 图片输入降级 ───────────────────────────────────────────────────────
+  // 所选模型可能不支持图片输入（如 xinjiang/Qwen3.8-Flash-Next）：DSH 会以
+  // `session/attachment-invalid`（reason: MODEL_DOES_NOT_SUPPORT_IMAGES）拒绝整个 prompt，
+  // 带图消息被整条丢弃（QQ 侧刷出「⚠️ 消息未被接受」）。这里首次被拒后记住该模型，
+  // 改以纯文本（保留"有图"提示）重投；之后带图消息不再附带图片块，避免每条都先失败一次。
+  const IMAGE_UNSUPPORTED_RE = /MODEL_DOES_NOT_SUPPORT_IMAGES|does not support image input|attachment-invalid/i;
+  const imageUnsupportedModels = new Set();
+  function currentModelKey() {
+    return `${String(cfg.dsh?.provider || 'deepseek-official')}/${String(cfg.dsh?.model || 'deepseek-flash')}`;
+  }
+  function modelSupportsImages() {
+    return !imageUnsupportedModels.has(currentModelKey());
+  }
+  /**
+   * 带媒体投递：模型不支持图片时自动去掉图片块重投。
+   * @param mediaParts resolveMediaList 的结果（可能含 image 块与非图片的文字说明块）。
+   */
+  async function promptWithMediaDegrade(sessionId, text, mediaParts, label) {
+    const parts = Array.isArray(mediaParts) ? mediaParts : [];
+    const imageParts = parts.filter((p) => p?.type === 'image');
+    const textParts = parts.filter((p) => p?.type !== 'image');
+    let accepted = await promptWithBusyRetry({ sessionId, mode: 'queue', content: [{ type: 'text', text }, ...parts] }, label);
+    if (accepted?.result?.ok || imageParts.length === 0) return accepted;
+    const err = accepted?.result?.error ?? {};
+    const errText = `${err.code ?? ''} ${err.message ?? ''} ${err.details?.reason ?? ''}`;
+    if (!IMAGE_UNSUPPORTED_RE.test(errText)) return accepted;
+    imageUnsupportedModels.add(currentModelKey());
+    log(`模型不支持图片输入，已降级为纯文本重投 (${label})：${err.message ?? err.code ?? ''}`);
+    const note = `\n\n[本条消息附带的 ${imageParts.length} 张图片未随附：当前模型不支持图片输入，无法查看图片内容]`;
+    accepted = await promptWithBusyRetry({ sessionId, mode: 'queue', content: [{ type: 'text', text: text + note }, ...textParts] }, label);
+    return accepted;
+  }
+
   // 实际的 DSH prompt 投递（不再直接对外暴露，统一走 promptQueues 串行队列）。
   async function deliverPromptNow(key, promptText, opts = {}) {
     if (!isSessionAllowedInCurrentMode(key)) throw new Error(`当前模式不允许会话 ${key}`);
@@ -8439,24 +8559,26 @@ async function main() {
         promptText += `\n\n【本次消息快照】\n${JSON.stringify(wakeSnapshot)}\n以上消息已提供，无需重复查询；partial=true 时用 qq_get_unread_messages(afterSeq=readThroughSeq) 继续读取。先处理当前消息；回复前如需确认后续补充，用 qq_wait_for_messages(purpose="reply") 补足短静默，已安静够久会立即返回，不要先长等。收尾只确认你已处理的 readThroughSeq（本地 seq，非 QQ messageId），传给 qq_mark_read 或 qq_set_wake_config 的 throughSeq；新到消息留待处理。`;
       }
     }
-    let content = [{ type: 'text', text: withSlangContext(promptText) }];
-    if (Array.isArray(opts.media) && opts.media.length > 0) {
-      const imageParts = await resolveMediaList(opts.media);
-      content = [{ type: 'text', text: withSlangContext(promptText) }, ...imageParts];
+    const promptBody = withSlangContext(promptText);
+    // 已探明不支持图片输入的模型不再抓图/附图（promptText 里已有【图片/表情】文字提示）。
+    let mediaParts = [];
+    if (Array.isArray(opts.media) && opts.media.length > 0 && modelSupportsImages()) {
+      mediaParts = await resolveMediaList(opts.media);
     }
     // 媒体解析成功后再标记退场，避免解析异常时残留退场标记。
     if (!isCurrentSession(key, sessionId)) throw new Error('投递前会话已重置或权限已变化');
     if (opts.farewell) social.exitingSessions.add(sessionId);
     let accepted;
     try {
-      accepted = await api.sessions.prompt({ sessionId, mode: 'queue', content });
+      accepted = await promptWithMediaDegrade(sessionId, promptBody, mediaParts, key);
     } catch (error) {
       if (opts.farewell) social.exitingSessions.delete(sessionId);
       throw error;
     }
     if (!accepted.result.ok) {
       if (opts.farewell) social.exitingSessions.delete(sessionId);
-      const errText = `${accepted.result.error.code}: ${accepted.result.error.message}`;
+      const errReason = accepted.result.error.details?.reason ? `（${String(accepted.result.error.details.reason).slice(0, 200)}）` : '';
+      const errText = `${accepted.result.error.code}: ${accepted.result.error.message}${errReason}`;
       const safeErrText = shouldAuditKey(key) && SENSITIVE_RE.test(errText) ? '（含敏感信息，已隐藏）' : errText;
       if (!opts.silent) await sendToQQ(key, `⚠️ 消息未被接受：${safeErrText}`);
       return { ok: false, error: safeErrText };
@@ -10099,7 +10221,9 @@ async function main() {
 
       // 触发成功：进入活跃，贴最近上下文 + 当前消息 + 人格（仅此一次），让 AI 回复
       enterActive(key);
-      const roleHint = currentRoleHint();
+      // 注意：这里**不能**再 `const roleHint = ...`。本块内重新声明会遮蔽函数作用域里
+      // L10122 的 roleHint，使同块内更早的引用（私聊活跃期即时投递那步）落入 TDZ，
+      // 抛 “Cannot access 'roleHint' before initialization”，私聊消息被整条丢弃。
       const currentLine = (isOwner && kind === 'private') ? `【管理员】${sender}：${textContent}` : `${sender}：${textContent}`;
       const directionHint = textContent.includes('[引用') ? DIRECTION_HINT + '\n' : '';
       const replyInstruction = direct
@@ -10150,19 +10274,17 @@ async function main() {
       }
       throw error;
     }
-    let content = [{ type: 'text', text: withSlangContext(promptText) }];
-    if (Array.isArray(mediaList) && mediaList.length > 0) {
-      const imageParts = await resolveMediaList(mediaList);
-      content = [{ type: 'text', text: withSlangContext(promptText) }, ...imageParts];
+    const promptBody = withSlangContext(promptText);
+    // 已探明不支持图片输入的模型不再抓图/附图（promptText 里已有【图片/表情】文字提示）。
+    let mediaParts = [];
+    if (Array.isArray(mediaList) && mediaList.length > 0 && modelSupportsImages()) {
+      mediaParts = await resolveMediaList(mediaList);
     }
     if (!isCurrentSession(key, sessionId)) throw new Error('投递前会话已重置或权限已变化');
-    const accepted = await api.sessions.prompt({
-      sessionId,
-      mode: 'queue',
-      content
-    });
+    const accepted = await promptWithMediaDegrade(sessionId, promptBody, mediaParts, key);
     if (!accepted.result.ok) {
-      const errText = `${accepted.result.error.code}: ${accepted.result.error.message}`;
+      const errReason = accepted.result.error.details?.reason ? `（${String(accepted.result.error.details.reason).slice(0, 200)}）` : '';
+      const errText = `${accepted.result.error.code}: ${accepted.result.error.message}${errReason}`;
       const safeErrText = shouldAuditKey(key) && SENSITIVE_RE.test(errText) ? '（含敏感信息，已隐藏）' : errText;
       await sendToQQ(key, `⚠️ 消息未被接受：${safeErrText}`);
       return;
