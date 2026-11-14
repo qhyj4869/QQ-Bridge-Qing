@@ -136,7 +136,9 @@ const LOCAL_EXECUTION_TOOLS = [
   // 插件/cordis 运行期检查：能读宿主状态（0.1.7 起只有这两个名字）
   'cordis_inspect_list', 'cordis_inspect_query',
   // 本机文件 + 进程：plugin-guard 会改写配置并 spawn pnpm
-  'dsh_snapshot', 'dsh_rollback', 'incident_resolved',
+  // 2026-11-14 对账 DSH 0.2.2-rc.1：dsh-plugin-guard 不再注册
+  // dsh_snapshot / dsh_rollback / incident_resolved，restrict 未知名字会抛错吞掉整个调用，
+  // 故从名单移除（历史证据见上方 2026-08-29 注释）。
   // 会话/交付/任务面
   // 注意：`todo_write` 与 `ask_user_question` **故意不在**此名单——它们是下面
   // SAFE_EXACT 允许的无害模型侧工具，两边不能自相矛盾。
