@@ -105,7 +105,7 @@ await test('R1 无令牌智能体调用：closed-agent 可发送/探测，v2 面
 // 两条消息，两条各自都不含完整 token，闸门就全部落行 —— 而拆条恰好是这个桥接
 // **鼓励**的行为（SPACE_SPLIT_HINT：想分多条消息时用空格分隔）。QQ 上拼起来就是完整令牌。
 // 这里把「拆分也必须拦住」钉成断言。
-await test('R17 拆成两条发送的会话令牌同样被拦截', async () => {
+await test('R17 整批拦截拆条令牌且没有任何 OneBot 外发', async () => {
   const h = await bridgeHarness();
   try {
     h.setMode('reserved2');
@@ -116,27 +116,36 @@ await test('R17 拆成两条发送的会话令牌同样被拦截', async () => {
     await withServer(h, async (port) => {
       // 整串：既有行为，必须拦。
       const whole = await call(port, '/api/socialV2/send-message', {
-        method: 'POST', token, body: { key: 'group:456', messages: [token] }
+        method: 'POST', token, body: { key: 'group:456', messages: [token], gapMode: 'fixed', gapMs: 100 }
       });
       assert.equal(whole.status, 500, '整串令牌必须被拦');
 
       // 拆两半：这是本次修复的目标。
       const half = Math.ceil(token.length / 2);
       const split = await call(port, '/api/socialV2/send-message', {
-        method: 'POST', token, body: { key: 'group:456', messages: [token.slice(0, half), token.slice(half)] }
+        method: 'POST', token, body: { key: 'group:456', messages: [token.slice(0, half), token.slice(half)], gapMode: 'fixed', gapMs: 100 }
       });
       assert.equal(split.status, 500, `拆两半的令牌必须同样被拦，实际 ${split.status} ${split.body}`);
 
-      // 三段 + 中间插字符：片段匹配必须仍然命中。
+      // 每段只有 8 字符，均短于逐条闸门的 12 字符窗口；整批拼接后仍是完整令牌。
+      const shortPieces = token.match(/.{1,8}/g);
+      assert.equal(shortPieces.length, 4, '新建会话的 32 字符令牌应拆成 4 段');
+      const short = await call(port, '/api/socialV2/send-message', {
+        method: 'POST', token, body: { key: 'group:456', messages: shortPieces, gapMode: 'fixed', gapMs: 100 }
+      });
+      const outbound = h.calls.http.filter((entry) => /\/send_(?:group|private)_msg$/.test(entry.url));
+      assert.equal(short.status, 500, `4x8 短片段令牌必须整批拒绝，实际 ${short.status}；OneBot 外发 ${outbound.length} 条`);
+
+      // 首两段短于逐条匹配窗口，也必须在发送任何一段前整批拒绝。
       const pieces = [token.slice(0, 10), token.slice(10, 20), token.slice(20)];
       const spaced = await call(port, '/api/socialV2/send-message', {
-        method: 'POST', token, body: { key: 'group:456', messages: pieces }
+        method: 'POST', token, body: { key: 'group:456', messages: pieces, gapMode: 'fixed', gapMs: 100 }
       });
       assert.equal(spaced.status, 500, `分段发送的令牌必须被拦，实际 ${spaced.status} ${spaced.body}`);
     });
 
     // 出站侧也确认：没有任何一条真的发到了 QQ。
-    const leaked = h.calls.sent.filter((m) => m.text && token.includes(String(m.text).slice(0, 12)));
+    const leaked = h.calls.http.filter((entry) => /\/send_(?:group|private)_msg$/.test(entry.url));
     assert.equal(leaked.length, 0, `不得有任何令牌片段发出：${JSON.stringify(leaked)}`);
   } finally { await h.close(); }
 });
@@ -654,7 +663,8 @@ await test('R2 send-burst 失败路径不再抛 ReferenceError，并回滚发送
         method: 'POST', token: st.agentToken, body: { key: 'group:456', messages: ['a', 'b'] }
       });
       assert.equal(res.status, 500, '发送失败应回 500');
-      assert.match(String(res.json?.error ?? ''), /gateway down|OneBot/i, `错误信息应可读，实际：${res.body}`);
+      assert.equal(res.json?.error, '操作失败，请查看本机 state/bridge.log 排查。');
+      assert.match(fs.readFileSync(path.join(h.temp, 'state/bridge.log'), 'utf8'), /gateway down|OneBot/i, '网关详情应仅保留在本机日志');
       assert.ok(!/st is not defined/.test(String(res.json?.error ?? '')), '不得泄露作用域错误');
     });
     assert.equal(st.sendTimes.length, before, '失败后预占的发送额度必须回滚（否则接下来一分钟被假 429）');
@@ -698,9 +708,9 @@ await test('R4 timeout/replyCheck 类暂存唤醒按定时器语义补发', asyn
     const text = h.calls.prompts[0].content.map((c) => String(c?.text ?? '')).join('\n');
     assert.match(text, /有限潜水时间已到|睡眠时间已到/);
 
-    // 第二条 @ 与未读无关但对应消息已被处理 → 仍然按消息语义跳过
+    // 第二条 @ 已标读，但标读不是回复确认，仍需补发点名。
     const second = h.replayPendingWakeReasonsV2('group:456');
-    assert.equal(second?.action, 'skipped', '已被当前回合处理的消息类唤醒仍然跳过');
+    assert.equal(second?.action, 'replayed', '已读不代表已回复，积压的点名唤醒必须补发');
   } finally { await h.close(); }
 });
 
@@ -770,7 +780,7 @@ await test('R7 未知 preset 名直接被拒（含路径穿越形态）', async 
 });
 
 // ── R8. wake-config 只接受已知 triggers 字段 ────────────────────────────────
-await test('R8 wake-config 丢弃未知 triggers 键（不落盘、不回传模型）', async () => {
+await test('R8 wake-config 拒绝未知 triggers 键（不落盘、不回传模型）', async () => {
   const h = await bridgeHarness();
   try {
     h.setMode('reserved2');
@@ -784,11 +794,14 @@ await test('R8 wake-config 丢弃未知 triggers 键（不落盘、不回传模�
           config: { mode: 'diving', infinite: true, triggers: { atMention: true, junkKey: 'x'.repeat(100), another: { nested: true } } }
         }
       });
-      assert.equal(res.status, 200, res.body);
-      assert.equal('junkKey' in res.json.wakeConfig.triggers, false, '响应里不得回传垃圾键');
-      assert.equal('another' in res.json.wakeConfig.triggers, false);
+      assert.equal(res.status, 400, res.body);
+      assert.match(res.json.error, /junkKey/);
       assert.equal(st.wakeConfig.triggers.junkKey, undefined, '内存态不得被污染');
-      assert.equal(st.wakeConfig.triggers.atMention, true, '已知字段仍需生效');
+      const valid = await call(port, '/api/socialV2/wake-config', {
+        method: 'POST', token: st.agentToken, body: { key: 'group:456', config: { mode: 'active', triggers: { atMention: true } } }
+      });
+      assert.equal(valid.status, 200, valid.body);
+      assert.equal(st.wakeConfig.triggers.atMention, true, '合法请求中的已知字段仍需生效');
       const file = JSON.parse(fs.readFileSync(path.join(h.temp, 'state', 'social-v2.json'), 'utf8'));
       assert.equal(file.conversations['group:456'].wakeConfig.triggers.junkKey, undefined, '落盘文件不得含垃圾键');
     });
@@ -930,7 +943,8 @@ await test('R15 /api/send/* 失败路径不抛作用域错误，并回滚发送�
       });
       assert.equal(res.status, 500, `发送失败应回 500，实际 ${res.status} ${res.body}`);
       const err = String(res.json?.error ?? '');
-      assert.match(err, /gateway down|OneBot/i, `错误信息应是网关原因，实际：${res.body}`);
+      assert.equal(err, '操作失败，请查看本机 state/bridge.log 排查。');
+      assert.match(fs.readFileSync(path.join(h.temp, 'state/bridge.log'), 'utf8'), /gateway down|OneBot/i, '网关详情应仅保留在本机日志');
       assert.ok(!/is not defined/.test(err), '不得把作用域错误当成给模型的错误信息');
     });
     assert.equal(st.sendTimes.length, before, '失败后预占的发送额度必须回滚（否则接下来一分钟被假 429）');
