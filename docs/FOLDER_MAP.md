@@ -23,6 +23,7 @@ DSH/                         ← 工作区根（不是仓库根）
 | `scripts/` | 离线回归、安装、诊断、探针和运维脚本 | 文件以 Git 跟踪清单为准；新增回归脚本应加入 `scripts/test-audit.mjs` |
 | `dsh/agent-presets/` | `qq-chat` / `qq-chat-v2` 的权威 preset 源 | 修改后运行 `node scripts/build-agent-preset-patches.mjs` 重新生成 bundle patch |
 | `plugins/` | DSH bundle：`qq-agent-presets` 与 `qq-mode-console` | 修改后需重新同步安装并重启 DSH；`qq-mode-console` 目前只有 host 半 |
+| `plugins-bridge/` | **桥接进程**的插件目录（宿主 `src/plugin-host.mjs`） | 与 `plugins/` 无关；`_` 前缀表示停用；改完只需重启桥接，见 [插件系统](guides/PLUGINS.md) |
 | `public/console.html` | 桥接自带本地控制台 | 修改前端契约时同步 fixture、基线和离线回归 |
 | `roles/` | 人格卡与人格写作说明 | 属于用户可编辑内容；权限和注入规则见 `RULES.md`、`roles/README.md` |
 | `assets/` | 仓库用图片等资源 | 当前仅跟踪 `deepseek娘.png`；演示视频作为 Release 附件管理，不入库 |

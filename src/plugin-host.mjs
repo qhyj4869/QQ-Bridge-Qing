@@ -1,0 +1,569 @@
+// 桥接进程的插件宿主。
+//
+// 设计目标（按优先级）：
+//   1. **绝不拖垮主链路**：任何插件抛错、返回垃圾、卡死，都只能影响它自己那一条，
+//      主链路按「没有这个插件」继续跑。所以每一次调用都包在 try/catch + 超时里。
+//   2. **可预测的顺序**：插件按目录名（或单文件名）字典序加载，过滤器按注册顺序串行，
+//      同一份配置每次启动的行为完全一致 —— 否则「今天好好的明天就乱回」没法排查。
+//   3. **不侵入主程序结构**：桥接是 1.3 万行的单体 main()，插件只能通过下面这几个
+//      钩子接触它：入站消息闸门、出站文本闸门、事件旁路、斜杠命令。
+//
+// 插件形态（二选一，放在 cfg.plugins.dir 下，默认 plugins-bridge/）：
+//   · 目录：  plugins-bridge/<name>/plugin.json + index.mjs
+//   · 单文件：plugins-bridge/<name>.mjs
+//
+// 模块约定：
+//   export const meta = { name, version, description, author }
+//   export default function setup(api) { ...; return { stop() {} } | undefined }
+//
+// 六个挂载点见下面 api 的注释。
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+/** 过滤器默认超时：超过就当「这个插件这次没说话」，绝不让主链路停在等插件上。 */
+const DEFAULT_TIMEOUT_MS = 5000;
+
+// ───────────────────────────────────────── 小工具 ─────────────────────────────────────────
+
+function atomicWriteJson(file, obj) {
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2));
+  fs.renameSync(tmp, file);
+}
+
+function readJsonSafe(file, fallback = null) {
+  try {
+    const raw = fs.readFileSync(file, 'utf8');
+    if (!raw.trim()) return fallback;
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+/** 带超时的调用。超时/抛错都返回 { ok:false, error }，调用方据此降级。 */
+async function guardedCall(label, fn, timeoutMs) {
+  let timer = null;
+  try {
+    const value = await Promise.race([
+      Promise.resolve().then(fn),
+      new Promise((_, reject) => {
+        // 注意：这里**不能** unref。超时计时器是让主链路「等插件那一下」的唯一活物，
+        // unref 之后事件循环会提前空掉，await 就永远悬在那里（实测表现为进程静默退出）。
+        timer = setTimeout(() => reject(new Error(`插件调用超过 ${timeoutMs}ms`)), timeoutMs);
+      })
+    ]);
+    return { ok: true, value };
+  } catch (error) {
+    return { ok: false, error: `${label}: ${error?.message ?? error}` };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+// ───────────────────────────────────────── 宿主 ─────────────────────────────────────────
+
+/**
+ * 创建插件宿主（不加载，只建壳）。用 `await host.load()` 真正扫描并导入。
+ *
+ * @param {object} options
+ * @param {string} options.root      仓库根（plugins-bridge/ 相对它解析）
+ * @param {string} options.stateDir  state 目录（插件私有存储写在 <stateDir>/plugins/）
+ * @param {object} options.config    整个 cfg（读 config.plugins.*）
+ * @param {Function} options.logger  日志函数（已带 [plugin] 前缀）
+ */
+export function createPluginHost({ root, stateDir, config, logger }) {
+  const log = typeof logger === 'function' ? logger : () => {};
+  const cfgPlugins = config?.plugins ?? {};
+  const dirSetting = String(cfgPlugins.dir || 'plugins-bridge');
+  const pluginsDir = path.isAbsolute(dirSetting) ? dirSetting : path.join(root, dirSetting);
+  const storeDir = path.join(stateDir, 'plugins');
+  const entriesCfg = cfgPlugins.entries && typeof cfgPlugins.entries === 'object' ? cfgPlugins.entries : {};
+
+  /** name -> 已加载插件运行时 */
+  const loaded = new Map();
+  /** 最近一次加载的明细（给 list()/日志/控制台用） */
+  let inventory = [];
+  let loadedOnce = false;
+
+  // 过滤器 / 事件 / 命令按注册顺序保存，保证串行顺序稳定
+  const incomingFilters = [];
+  const outgoingFilters = [];
+  const listeners = new Map();   // event -> [{ plugin, fn }]
+  const commands = new Map();    // 命令名 -> { plugin, def }
+
+  let sendImpl = null;           // 由 bridge.js 注入：sendToQQ
+  let closed = false;
+
+  // ── 事件 ──────────────────────────────────────────────────────────────
+  const EVENTS = new Set([
+    'ready',            // 插件全部加载完，桥接即将开始收发
+    'message.incoming', // 消息通过闸门，即将进入主链路
+    'message.outgoing', // 一条文本已排队发往 QQ
+    'message.blocked',  // 被某个插件丢弃/接管
+    'bridge.shutdown'
+  ]);
+
+  function on(event, fn) {
+    const name = String(event);
+    if (!EVENTS.has(name)) throw new Error(`未知事件：${name}（可用：${[...EVENTS].join(' / ')}）`);
+    if (typeof fn !== 'function') throw new Error('事件处理器必须是函数');
+    return { event: name, fn };
+  }
+
+  async function emit(event, payload) {
+    if (closed) return;
+    const list = listeners.get(event);
+    if (!list?.length) return;
+    for (const item of list) {
+      const r = await guardedCall(`${item.plugin}.on(${event})`, () => item.fn(payload), item.timeoutMs);
+      if (!r.ok) log(`⚠️ ${r.error}`);
+    }
+  }
+
+  // ── 每个插件拿到的 api ─────────────────────────────────────────────────
+  function buildApi(plugin) {
+    const { name, timeoutMs, options } = plugin;
+
+    const api = {
+      /** 插件名（等于目录/文件名，也是配置键） */
+      name,
+      /** 插件自己的配置片段：config.plugins.entries["<name>"].options */
+      config: options && typeof options === 'object' ? options : {},
+      /** 带 [<name>] 前缀的日志 */
+      log: (...args) => log(`[${name}]`, ...args),
+
+      /**
+       * 订阅事件。返回取消订阅函数。
+       * 事件：ready / message.incoming / message.outgoing / message.blocked / bridge.shutdown
+       */
+      on(event, fn) {
+        const { event: evt, fn: handler } = on(event, fn);
+        if (!listeners.has(evt)) listeners.set(evt, []);
+        const item = { plugin: name, fn: handler, timeoutMs };
+        listeners.get(evt).push(item);
+        return () => {
+          const arr = listeners.get(evt);
+          const i = arr?.indexOf(item) ?? -1;
+          if (i >= 0) arr.splice(i, 1);
+        };
+      },
+
+      /**
+       * 入站过滤器：在所有权限/授权判定**之后**、进入主链路**之前**执行。
+       *
+       * ctx = {
+       *   key, kind, id, event,                 // 'group:123' / 'private:456'
+       *   text,      // 含引用上下文的完整文本
+       *   plain,     // 只有本条消息自己的文字（命令判断应该用它）
+       *   media,     // [{type, ...}] 媒体段
+       *   isOwner,   // 是否管理员
+       * }
+       *
+       * 返回值：
+       *   undefined / null            → 不干预，交给下一个过滤器
+       *   { text?, plain? }           → 改写文本后继续（媒体等其它字段不变）
+       *   { handled: true }           → 本插件已完全处理（自己负责回复），主链路终止
+       *   { drop: true, reason? }     → 静默丢弃，主链路终止
+       */
+      filterIncoming(fn) {
+        if (typeof fn !== 'function') throw new Error('filterIncoming 需要函数');
+        const item = { plugin: name, fn, timeoutMs };
+        incomingFilters.push(item);
+        return () => {
+          const i = incomingFilters.indexOf(item);
+          if (i >= 0) incomingFilters.splice(i, 1);
+        };
+      },
+
+      /**
+       * 出站过滤器：一条文本交给 sendToQQ 之后、真正分段发送之前执行。
+       *
+       * ctx = { key, kind, id, ai, text }
+       * 返回值：
+       *   undefined / null   → 不干预
+       *   { text }           → 改写后继续
+       *   { drop: true }     → 这条不发（记日志）
+       */
+      filterOutgoing(fn) {
+        if (typeof fn !== 'function') throw new Error('filterOutgoing 需要函数');
+        const item = { plugin: name, fn, timeoutMs };
+        outgoingFilters.push(item);
+        return () => {
+          const i = outgoingFilters.indexOf(item);
+          if (i >= 0) outgoingFilters.splice(i, 1);
+        };
+      },
+
+      /**
+       * 注册斜杠命令。命令在入站闸门里最先匹配，命中后不进入 AI 链路。
+       * 默认 ownerOnly=true：群友发同名命令会被**忽略而不是执行**。
+       *
+       * def = { name, aliases?, ownerOnly?, description?, handler(ctx, args) }
+       * handler 返回值：true/false 表示是否已自行回复（都算命中并终止链路）。
+       */
+      command(def) {
+        const names = [def?.name, ...(def?.aliases ?? [])].filter(Boolean).map((s) => String(s).toLowerCase());
+        if (!names.length) throw new Error('command 需要 name');
+        if (typeof def.handler !== 'function') throw new Error(`命令 ${names[0]} 缺少 handler`);
+        for (const n of names) {
+          if (commands.has(n)) throw new Error(`命令重名：/${n}（已被 ${commands.get(n).plugin} 注册）`);
+        }
+        const entry = {
+          plugin: name,
+          def: { ...def, name: names[0], names, ownerOnly: def.ownerOnly !== false },
+          timeoutMs
+        };
+        for (const n of names) commands.set(n, entry);
+        return () => { for (const n of names) if (commands.get(n) === entry) commands.delete(n); };
+      },
+
+      /** 发一条 QQ 消息（走主链路的 sendToQQ，因此带分段/限速/敏感词处理/出站过滤器）。 */
+      async send(key, text, opts = {}) {
+        if (!sendImpl) throw new Error('发送通道尚未注入（桥接还没启动完）');
+        return sendImpl(key, String(text ?? ''), opts);
+      },
+
+      /** 插件私有持久化存储（state/plugins/<name>.json），同步读写。 */
+      store: makeStore(name),
+
+      /** 注入的只读桥接信息 */
+      get bridge() {
+        return {
+          ownerQQ: config?.ownerQQ ?? '',
+          consolePort: config?.consolePort ?? null,
+          pluginsDir
+        };
+      }
+    };
+    return api;
+  }
+
+  // ── 私有存储 ──────────────────────────────────────────────────────────
+  function makeStore(name) {
+    const file = path.join(storeDir, `${name.replace(/[^\w.-]/g, '_')}.json`);
+    let cache = null;
+    const read = () => {
+      if (cache) return cache;
+      const data = readJsonSafe(file, {});
+      cache = data && typeof data === 'object' && !Array.isArray(data) ? data : {};
+      return cache;
+    };
+    const write = () => {
+      try { atomicWriteJson(file, cache); } catch (error) { log(`⚠️ [${name}] 存储写入失败：${error?.message ?? error}`); }
+    };
+    return {
+      file,
+      get(key, fallback = null) {
+        const v = read()[key];
+        return v === undefined ? fallback : v;
+      },
+      set(key, value) {
+        read()[String(key)] = value;
+        write();
+        return value;
+      },
+      delete(key) {
+        const had = Object.hasOwn(read(), String(key));
+        delete read()[String(key)];
+        if (had) write();
+        return had;
+      },
+      all() { return { ...read() }; },
+      clear() { cache = {}; write(); }
+    };
+  }
+
+  // ── 发现 + 导入 ───────────────────────────────────────────────────────
+  /** 解析一个入口（目录或 .mjs 文件），返回 { entryFile, manifest, name } 或 null */
+  function resolveEntry(absPath, direntIsDir) {
+    const base = path.basename(absPath);
+    if (!direntIsDir) {
+      if (!/\.(mjs|js)$/i.test(base)) return null;
+      const name = base.replace(/\.(mjs|js)$/i, '');
+      const manifest = readJsonSafe(path.join(pluginsDir, `${name}.json`), null) ?? {};
+      return { entryFile: absPath, manifest, name: manifest.name || name };
+    }
+    const manifest = readJsonSafe(path.join(absPath, 'plugin.json'), null)
+      ?? readJsonSafe(path.join(absPath, 'package.json'), null)
+      ?? {};
+    const main = String(manifest.main || 'index.mjs');
+    const entryFile = path.join(absPath, main);
+    if (!fs.existsSync(entryFile)) return null;
+    return { entryFile, manifest, name: manifest.name || base };
+  }
+
+  /** 扫描目录，返回候选入口（未过滤启用状态） */
+  function discover() {
+    if (!fs.existsSync(pluginsDir)) return [];
+    let dirents = [];
+    try {
+      dirents = fs.readdirSync(pluginsDir, { withFileTypes: true });
+    } catch (error) {
+      log(`⚠️ 读取插件目录失败：${error?.message ?? error}`);
+      return [];
+    }
+    const found = [];
+    for (const d of dirents.sort((a, b) => a.name.localeCompare(b.name))) {
+      // 约定：`.` 开头（隐藏）、`_` 开头（停用示例/备份）、node_modules 一律跳过。
+      // 想临时停用一个插件，把目录改名加 `_` 前缀即可，不必删配置。
+      if (d.name.startsWith('.') || d.name.startsWith('_') || d.name === 'node_modules' || d.name === 'README.md') continue;
+      const abs = path.join(pluginsDir, d.name);
+      try {
+        const entry = resolveEntry(abs, d.isDirectory());
+        if (entry) found.push({ ...entry, dir: abs });
+      } catch (error) {
+        found.push({ name: d.name, error: `解析失败：${error?.message ?? error}` });
+      }
+    }
+    return found;
+  }
+
+  async function load() {
+    if (loadedOnce) await unload();
+    inventory = [];
+
+    if (cfgPlugins.enabled === false) {
+      log('插件系统已禁用（config.plugins.enabled=false）');
+      loadedOnce = true;
+      return inventory;
+    }
+
+    const candidates = discover();
+    if (!candidates.length) {
+      log(`插件目录为空或不存在：${pluginsDir}`);
+      loadedOnce = true;
+      return inventory;
+    }
+
+    for (const cand of candidates) {
+      const name = cand.name;
+      const entryCfg = entriesCfg[name] ?? {};
+      if (cand.error) {
+        inventory.push({ name, ok: false, error: cand.error });
+        log(`⚠️ ${name}：${cand.error}`);
+        continue;
+      }
+      if (entryCfg.enabled === false) {
+        inventory.push({ name, ok: false, enabled: false });
+        log(`跳过已禁用插件：${name}`);
+        continue;
+      }
+
+      const timeoutMs = Number.isFinite(entryCfg.timeoutMs) && entryCfg.timeoutMs > 0
+        ? Math.floor(entryCfg.timeoutMs)
+        : DEFAULT_TIMEOUT_MS;
+
+      let mod;
+      try {
+        // 带 mtime 查询串：reload 时能拿到新模块，而不是命中 ESM 缓存
+        const bust = `?v=${Date.now()}`;
+        mod = await import(pathToFileURL(cand.entryFile).href + bust);
+      } catch (error) {
+        inventory.push({ name, ok: false, error: `导入失败：${error?.message ?? error}` });
+        log(`⚠️ 插件 ${name} 导入失败（已跳过）：${error?.stack ?? error?.message ?? error}`);
+        continue;
+      }
+
+      const setupFn = mod.default ?? mod.setup;
+      if (typeof setupFn !== 'function') {
+        inventory.push({ name, ok: false, error: '没有 default/setup 导出函数' });
+        log(`⚠️ 插件 ${name} 缺少 setup 导出（已跳过）`);
+        continue;
+      }
+
+      const meta = mod.meta && typeof mod.meta === 'object' ? mod.meta : {};
+      const plugin = {
+        name,
+        meta,
+        version: String(meta.version ?? cand.manifest?.version ?? '0.0.0'),
+        description: String(meta.description ?? cand.manifest?.description ?? ''),
+        timeoutMs,
+        options: entryCfg.options ?? {},
+        entryFile: cand.entryFile,
+        teardown: null,
+        error: null
+      };
+
+      const api = buildApi(plugin);
+      // 记录该插件注册了什么，卸载时按 plugin 名扫掉
+      const r = await guardedCall(`${name}.setup`, () => setupFn(api), timeoutMs * 4);
+      if (!r.ok) {
+        plugin.error = r.error;
+        inventory.push({ name, ok: false, version: plugin.version, error: r.error });
+        log(`⚠️ 插件 ${name} 初始化失败（已跳过）：${r.error}`);
+        // 初始化失败时它可能已经注册了一半，全部撤掉
+        removeRegistrationsOf(name);
+        continue;
+      }
+      if (r.value && typeof r.value.stop === 'function') plugin.teardown = r.value.stop;
+      if (r.value && typeof r.value === 'function') plugin.teardown = r.value;
+
+      loaded.set(name, plugin);
+      inventory.push({
+        name,
+        ok: true,
+        version: plugin.version,
+        description: plugin.description,
+        source: path.relative(root, cand.entryFile)
+      });
+    }
+
+    loadedOnce = true;
+    const okCount = inventory.filter((i) => i.ok).length;
+    log(`已加载 ${okCount}/${inventory.length} 个插件（目录 ${path.relative(root, pluginsDir) || '.'}）`);
+    for (const item of inventory) {
+      if (item.ok) log(`  ✓ ${item.name} v${item.version}${item.description ? ` — ${item.description}` : ''}`);
+      else if (item.error) log(`  ✗ ${item.name}：${item.error}`);
+    }
+    return inventory;
+  }
+
+  /** 撤掉某个插件注册的所有钩子（初始化失败或卸载时用） */
+  function removeRegistrationsOf(name) {
+    for (const list of [incomingFilters, outgoingFilters]) {
+      for (let i = list.length - 1; i >= 0; i--) if (list[i].plugin === name) list.splice(i, 1);
+    }
+    for (const [evt, arr] of listeners) {
+      const kept = arr.filter((x) => x.plugin !== name);
+      if (kept.length) listeners.set(evt, kept); else listeners.delete(evt);
+    }
+    for (const [cmd, entry] of commands) if (entry.plugin === name) commands.delete(cmd);
+  }
+
+  async function unload() {
+    for (const [name, plugin] of [...loaded]) {
+      try { await plugin.teardown?.(); } catch (error) { log(`⚠️ 插件 ${name} 卸载报错：${error?.message ?? error}`); }
+      removeRegistrationsOf(name);
+    }
+    loaded.clear();
+  }
+
+  /** 开发用热重载：重新扫描并导入全部插件。 */
+  async function reload() {
+    log('重载插件…');
+    const before = incomingFilters.length + outgoingFilters.length;
+    await load();
+    const after = incomingFilters.length + outgoingFilters.length;
+    return { loaded: [...loaded.keys()], filters: after, previousFilters: before };
+  }
+
+  // ── 闸门执行 ──────────────────────────────────────────────────────────
+
+  /**
+   * 入站闸门：先匹配命令，再串行跑过滤器。
+   * @returns {{ blocked?: boolean, handled?: boolean, drop?: boolean, reason?: string, text?: string, plain?: string }}
+   */
+  async function gateIncoming(ctx) {
+    if (closed) return { blocked: false };
+    let text = ctx.text;
+    let plain = ctx.plain;
+
+    // 1) 命令。用 plain（不含引用原文），避免引用一条老消息误触发命令。
+    const commandMatch = matchCommand(plain);
+    if (commandMatch) {
+      const { entry, args, name } = commandMatch;
+      if (ctx.isOwner || entry.def.ownerOnly === false) {
+        // ctx.command 给**规范名**（别名不会让插件看到两个身份），ctx.matched 是实际输入的那个词
+        const live = { ...ctx, text, plain, command: entry.def.name, matched: name, args };
+        const r = await guardedCall(`${entry.plugin}:/${name}`, () => entry.def.handler(live, args), entry.timeoutMs);
+        if (!r.ok) {
+          // 命令失败时**不要**把消息放回主链路：否则 `/echo xxx` 会原样变成 agent 的 prompt，
+          // 既烧 token 又答不到点上（AI 会去回一句斜杠命令）。宁可静默 + 记日志。
+          log(`⚠️ 命令 /${name} 执行失败：${r.error}`);
+          return { blocked: true, error: true, command: entry.def.name, plugin: entry.plugin };
+        }
+        log(`命令 /${name} 已由插件 ${entry.plugin} 处理（${ctx.key}）`);
+        return { blocked: true, handled: true, command: entry.def.name, matched: name, plugin: entry.plugin };
+      }
+      log(`非管理员尝试执行命令 /${name}（${ctx.key}），已忽略`);
+      return { blocked: true, ignored: true, command: entry.def.name, matched: name };
+    }
+
+    // 2) 过滤器链
+    for (const item of incomingFilters) {
+      const r = await guardedCall(`${item.plugin}.filterIncoming`, () => item.fn({ ...ctx, text, plain }), item.timeoutMs);
+      if (!r.ok) { log(`⚠️ ${r.error}`); continue; }
+      const out = r.value;
+      if (!out || typeof out !== 'object') continue;      // 不干预
+      if (out.drop) {
+        log(`插件 ${item.plugin} 丢弃了 ${ctx.key} 的消息（${out.reason ?? '无原因'}）`);
+        await emit('message.blocked', { ...ctx, text, plain, by: item.plugin, reason: out.reason ?? '' });
+        return { blocked: true, drop: true, reason: out.reason ?? '', plugin: item.plugin };
+      }
+      if (out.handled) {
+        return { blocked: true, handled: true, plugin: item.plugin };
+      }
+      if (typeof out.text === 'string' && out.text !== text) text = out.text;
+      if (typeof out.plain === 'string' && out.plain !== plain) plain = out.plain;
+    }
+
+    return { blocked: false, text, plain };
+  }
+
+  /** 出站闸门：串行跑过滤器，返回最终文本或 drop 标记。 */
+  async function gateOutgoing(ctx) {
+    if (closed) return { text: ctx.text, dropped: false };
+    let text = String(ctx.text ?? '');
+    for (const item of outgoingFilters) {
+      const r = await guardedCall(`${item.plugin}.filterOutgoing`, () => item.fn({ ...ctx, text }), item.timeoutMs);
+      if (!r.ok) { log(`⚠️ ${r.error}`); continue; }
+      const out = r.value;
+      if (!out || typeof out !== 'object') continue;
+      if (out.drop) return { text, dropped: true, plugin: item.plugin };
+      if (typeof out.text === 'string' && out.text !== text) text = out.text;
+    }
+    return { text, dropped: false };
+  }
+
+  /** 匹配斜杠命令：`/name args` 或 `!name args` */
+  function matchCommand(plain) {
+    const m = /^\s*[/／!！]\s*([A-Za-z0-9_\-\u4e00-\u9fa5]+)(?:\s+([\s\S]*))?$/.exec(String(plain ?? ''));
+    if (!m) return null;
+    const key = m[1].toLowerCase();
+    const entry = commands.get(key);
+    if (!entry) return null;
+    return { entry, name: key, args: (m[2] ?? '').trim() };
+  }
+
+  // ── 对外 ──────────────────────────────────────────────────────────────
+  return {
+    load,
+    unload,
+    reload,
+    emit,
+    gateIncoming,
+    gateOutgoing,
+    matchCommand,
+    /** 注入发送通道（bridge.js 传 sendToQQ） */
+    setSender(fn) { sendImpl = fn; },
+    hasIncomingFilters: () => incomingFilters.length > 0,
+    hasOutgoingFilters: () => outgoingFilters.length > 0,
+    hasCommands: () => commands.size > 0,
+    /** 已加载插件清单（不含实现细节，可以安全打印/给控制台） */
+    list: () => inventory.map((i) => ({ ...i })),
+    names: () => [...loaded.keys()],
+    commands: () => [...commands.keys()],
+    get dir() { return pluginsDir; },
+    /** 关停：先发事件让插件收尾，再卸载。幂等。 */
+    async close() {
+      if (closed) return;
+      await emit('bridge.shutdown', {});
+      closed = true;
+      await unload();
+    },
+    async getInvocationCounts() {
+      return {
+        incomingFilters: incomingFilters.length,
+        outgoingFilters: outgoingFilters.length,
+        events: [...listeners].map(([k, v]) => [k, v.length]),
+        commands: commands.size
+      };
+    },
+    async ready() { await emit('ready', { plugins: [...loaded.keys()] }); }
+  };
+}

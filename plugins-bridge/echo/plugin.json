@@ -1,0 +1,6 @@
+{
+  "name": "echo",
+  "version": "1.0.0",
+  "description": "最小示例插件：提供 /echo 与 /pluginstat 两个管理员命令",
+  "main": "index.mjs"
+}

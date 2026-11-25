@@ -60,6 +60,19 @@
   "security": {
     "interceptNotify": true
   },
+  "plugins": {
+    "enabled": true,
+    "dir": "plugins-bridge",
+    "entries": {
+      "echo": {
+        "enabled": true,
+        "timeoutMs": 5000,
+        "options": {
+          "verbose": false
+        }
+      }
+    }
+  },
   "slang": {
     "enabled": true,
     "extractMinMessages": 10,

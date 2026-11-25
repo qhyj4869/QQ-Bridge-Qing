@@ -1,5 +1,6 @@
 import { resolveInstalledPreset, synchronizePreset } from './preset-sync.js';
 import { renderPatch } from '../scripts/build-agent-preset-patches.mjs';
+import { createPluginHost } from './plugin-host.mjs';
 // QQ ↔ DeepSeek Harness 桥接主程序。
 //
 // 链路：
@@ -64,6 +65,8 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 const STATE_DIR = path.join(ROOT, 'state');
+// 插件宿主：在 main() 里创建，进程退出钩子要靠它让插件收尾（插件可能持有定时器/连接）。
+let pluginHost = null;
 const STATE_FILE = path.join(STATE_DIR, 'sessions.json');
 const ROLE_STATE_FILE = path.join(STATE_DIR, 'current-role.json');
 const SLANG_FILE = path.join(STATE_DIR, 'slang.json');
@@ -744,6 +747,16 @@ function loadConfig() {
     consoleToken: file.consoleToken ?? '',
     // 价目表覆盖项（可选）。留空即用 src/model-prices.js 的官方默认价。
     pricing: file.pricing ?? null,
+    // ── 插件系统（桥接进程自己的扩展，不是 plugins/ 里的 DSH bundle）──
+    // dir 相对于仓库根；entries 按插件名关闭/调参，例如
+    //   "entries": { "echo": { "enabled": false, "timeoutMs": 3000, "options": { "prefix": "~" } } }
+    plugins: {
+      enabled: true,
+      dir: 'plugins-bridge',
+      ...(file.plugins ?? {}),
+      // entries 单独合并：用户只写一个插件时不该把默认结构整个覆盖掉
+      entries: { ...(file.plugins?.entries ?? {}) }
+    },
     security: {
       interceptNotify: true,
       ...(file.security ?? {})
@@ -1480,6 +1493,19 @@ async function main() {
   hardenStateDirAcl();
   acquireLock();
   loadState();
+
+  // ── 插件系统（桥接进程侧扩展） ──────────────────────────────────────────
+  // 宿主自己不会抛错：坏插件只被跳过并记日志，主链路照常跑。
+  const plugins = await createPluginHost({
+    root: ROOT,
+    stateDir: STATE_DIR,
+    config: cfg,
+    logger: (...args) => log('[plugin]', ...args)
+  });
+  pluginHost = plugins;
+  await plugins.load();
+  // 插件发消息统一走主链路的 sendToQQ：分段、限速、敏感词、出站过滤器全部自动生效。
+  plugins.setSender((key, msg, opts) => sendToQQ(key, msg, opts));
 
   // ── 群聊黑话/网络用语学习（slang） ──────────────────────────────────────
   let slangEntries = [];
@@ -7896,7 +7922,33 @@ async function main() {
   // 更新 lastAiReplyAt / 活跃调度，实际群里什么都没收到，而且只有一行滚动日志能看出问题。
   const lastSendFailed = new Map(); // key -> true（下一次成功即清除）
 
-  function sendToQQ(key, msg, { ai = false } = {}) {
+  /**
+   * 出站闸门 + 发送。
+   *
+   * 为什么包一层而不是插进 sendToQQ 里：分段、限速、发送链的顺序语义（尤其是
+   * 「先文字后表情」和 sendBurst 共用同一条链）必须原样保留，所以插件闸门在
+   * **进入发送链之前**跑完，之后仍然交给原来那条顺序链。
+   */
+  async function sendToQQ(key, msg, opts = {}) {
+    const { ai = false } = opts;
+    let finalText = msg;
+    if (plugins.hasOutgoingFilters()) {
+      const [kind, id] = String(key).split(':');
+      const gate = await plugins.gateOutgoing({ key, kind, id, ai, text: String(msg ?? '') });
+      if (gate.dropped) {
+        log(`插件 ${gate.plugin} 拦截了发往 ${key} 的消息`);
+        return;
+      }
+      finalText = gate.text;
+    }
+    const [k2, id2] = String(key).split(':');
+    Promise.resolve()
+      .then(() => plugins.emit('message.outgoing', { key, kind: k2, id: id2, ai, text: finalText }))
+      .catch(() => {});
+    return sendToQQDirect(key, finalText, opts);
+  }
+
+  function sendToQQDirect(key, msg, { ai = false } = {}) {
     let sendChain = sendChainFor(key);
     const assertSendAllowed = captureSendGuard(key, { ai });
     const safeMsg = redactKnownTokensOnly(msg);
@@ -11843,8 +11895,8 @@ async function main() {
     const resolveReply = (messageId) => resolveReplyInfo(kind, id, messageId, event.self_id);
     // textContent 带引用对象信息，供 DSH 判断“这句话在对谁说”；
     // plainContent 只保留当前消息自己的文字，用于命令/指向性判断，避免被引用原文干扰。
-    const textContent = await segmentsToText(event.message ?? [], { resolveAtName, resolveReply });
-    const plainContent = await segmentsToText(event.message ?? [], { resolveAtName, includeReply: false });
+    let textContent = await segmentsToText(event.message ?? [], { resolveAtName, resolveReply });
+    let plainContent = await segmentsToText(event.message ?? [], { resolveAtName, includeReply: false });
     const mediaList = extractMediaFromSegments(event.message ?? []);
     const messageRef = String(event.message_id ?? event.msg_id ?? event.message_seq ?? '');
     const seqRef = event.message_seq != null ? String(event.message_seq) : '';
@@ -11870,6 +11922,29 @@ async function main() {
     if (!plainContent && !quoteTargetIsSelf) return;
     const isOwner = String(event.user_id) === String(cfg.ownerQQ ?? '');
     const roleState = readRoleState();
+
+    // ── 插件闸门 ────────────────────────────────────────────────────────────
+    // 位置刻意选在「已确认这条消息要被处理」之后、挂起提问/静默模式/命令之前：
+    //   · 在授权与忽略名单之后 → 未授权会话的消息不会漏给插件；
+    //   · 在挂起提问之前 → 插件命令（/stop 之类）不会被当成对 agent 提问的回答吞掉；
+    //   · 在空文本过滤之后 → 插件不必自己处理「只有引用没有正文」的边角情况。
+    // 插件能做的三件事：改写 text/plain、自己接管（handled）、静默丢弃（drop）。
+    if (plugins.hasIncomingFilters() || plugins.hasCommands()) {
+      const gate = await plugins.gateIncoming({
+        key, kind, id, event, text: textContent, plain: plainContent, media: mediaList, isOwner
+      });
+      if (gate.blocked) {
+        appendActivity(`${key}（插件${gate.handled ? '接管' : '拦截'}${gate.plugin ? `：${gate.plugin}` : ''}）：${plainContent.slice(0, 80)}`);
+        return;
+      }
+      if (typeof gate.text === 'string') textContent = gate.text;
+      if (typeof gate.plain === 'string') plainContent = gate.plain;
+    }
+    Promise.resolve()
+      .then(() => plugins.emit('message.incoming', {
+        key, kind, id, event, text: textContent, plain: plainContent, media: mediaList, isOwner
+      }))
+      .catch(() => {});
 
     // 若该会话有挂起的提问/审批，先当作回答处理（用当前消息自己的文字，不含引用原文）。
     //
@@ -13112,6 +13187,8 @@ async function main() {
     log(`SnowLuma 首次连接未成功（将在后台自动重连并尝试自愈 WS token）: ${error?.message ?? error}`);
   });
   log('桥接已启动。按 Ctrl+C 退出。');
+  // 插件收尾信号（真正卸载在 SIGINT/SIGTERM 里做，这里只让插件知道「链路已通」）。
+  await plugins.ready();
   // 预热表情库：启动时同步一次 QQ 收藏表情，失败不阻塞（AI 首次调用工具时还会再试）。
   if (cfg.socialV2?.sticker?.enabled !== false) {
     syncStickerLibrary(true).catch((error) => log('启动预热表情库失败:', error?.message ?? error));
@@ -13127,11 +13204,14 @@ process.on('SIGINT', () => {
   log('退出中…');
   saveState();
   releaseLock();
+  // 插件可能持有定时器/连接：尽力收尾，但绝不让它挡住退出（同步钩子里不能 await）。
+  try { pluginHost?.close?.(); } catch {}
   process.exit(0);
 });
 process.on('SIGTERM', () => {
   saveState();
   releaseLock();
+  try { pluginHost?.close?.(); } catch {}
   process.exit(0);
 });
 process.on('unhandledRejection', (error) => {

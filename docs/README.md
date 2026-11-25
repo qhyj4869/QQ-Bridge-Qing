@@ -17,6 +17,7 @@
 | [权限与安全规则](../RULES.md) | 四种模式、权限分层、人格与仿真提示词、黑话学习和管理命令 | ✅ |
 | [控制台「令牌与花费」看板](guides/TOKEN_USAGE_CONSOLE.md) | 用量来源、计价口径、API、配置和存储 | ✅ |
 | [控制台离线预览与回归](guides/CONSOLE-UI-TESTING.md) | `npm run preview:console`、`npm run test:console-ui` 与基线维护 | ✅ |
+| [插件系统](guides/PLUGINS.md) | 桥接进程侧的扩展：斜杠命令、入/出站过滤、事件旁路、故障隔离与配置 | ✅ 2026-11-25 |
 | [发布前隐私检查](guides/PRIVACY.md) | 工作树与历史扫描、命中判读、CI 用法及历史扫描存档 | ✅ |
 | [安全基线与威胁模型](guides/SECURITY_BASELINE.md) | 已实现的安全边界、残余风险、发布检查和改动检查单 | ✅ |
 | [第三方组件与数据传输说明](../NOTICE.md) | 著作权、许可、第三方组件、独立关系、主要网络出口和使用风险 | ✅ |

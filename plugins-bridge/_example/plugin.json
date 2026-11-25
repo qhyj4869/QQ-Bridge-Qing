@@ -1,0 +1,6 @@
+{
+  "name": "example",
+  "version": "1.0.0",
+  "description": "进阶示例（停用状态）：出站文本过滤、事件旁路、定时任务",
+  "main": "index.mjs"
+}

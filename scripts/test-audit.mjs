@@ -23,6 +23,8 @@ const tests = [
   // 活体适配验证自身的离线协议回归：必要端点不能假通过，超时后必须停止并归档。
   'test-adaptation-probes.mjs',
   'test-md-to-plain.mjs', 'test-slang-learn.mjs', 'test-mux-reconnect.mjs',
+  // 插件宿主：发现/加载/跳过坏插件、入站与出站闸门、斜杠命令权限、插件私有存储。
+  'test-plugins.mjs',
   // restart.bat 只能停止经锁/PID 验证的本实例，不能按全机进程名误杀其他项目。
   'test-restart-instance.mjs',
   'test-token-economy.mjs', 'test-qq-model-view.mjs', 'test-qq-preset-contract.mjs',
