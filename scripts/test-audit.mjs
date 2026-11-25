@@ -27,6 +27,9 @@ const tests = [
   'test-plugins.mjs',
   // 语音插件：命中概率/冷却、语音库与 TTS 两条来源、发送失败退回文字、管理命令。
   'test-voice-chance.mjs',
+  // 多管理员（两个 ownerQQ）：配置解析、closed-agent/挂起审批等全部判定点、
+  // 控制台白名单读写都要认第二个管理员（漏一处＝那个人静默失权）。
+  'test-multi-owner.mjs',
   // restart.bat 只能停止经锁/PID 验证的本实例，不能按全机进程名误杀其他项目。
   'test-restart-instance.mjs',
   'test-token-economy.mjs', 'test-qq-model-view.mjs', 'test-qq-preset-contract.mjs',

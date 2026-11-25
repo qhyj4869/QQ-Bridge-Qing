@@ -61,7 +61,7 @@ export const QqModeSchema = z.object({
   mode: z.union([
     z.const('chat'), z.const('closed-agent'), z.const('reserved'), z.const('reserved2'), z.const('simulation')
   ]).default('reserved2'),
-  ownerQQ: z.string().description('管理员 QQ（ownerQQ）；留空表示不通过 DSH 设置覆盖 config.json'),
+  ownerQQ: z.string().description('管理员 QQ（ownerQQ）；多个用逗号分隔；留空表示不通过 DSH 设置覆盖 config.json'),
 });
 
 /**
@@ -96,7 +96,7 @@ export const Config = z.object({
   mode: z.union([
     z.const('chat'), z.const('closed-agent'), z.const('reserved'), z.const('reserved2'), z.const('simulation')
   ]).default('reserved2').extra('volatile', true),
-  ownerQQ: z.string().description('管理员 QQ（ownerQQ）；留空表示不通过 DSH 设置覆盖 config.json').extra('volatile', true),
+  ownerQQ: z.string().description('管理员 QQ（ownerQQ）；多个用逗号分隔；留空表示不通过 DSH 设置覆盖 config.json').extra('volatile', true),
 });
 
 /**

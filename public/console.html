@@ -2454,9 +2454,9 @@ button:active:not(:disabled) {
       <input type="text" id="wlGroups" placeholder="123456789, 123456">
       <label>允许的私聊 QQ（逗号分隔）</label>
       <input type="text" id="wlPrivate" placeholder="123456789">
-      <label>管理员 QQ（ownerQQ，最高权限）</label>
-      <input type="text" id="ownerQQ" placeholder="123456789">
-      <div class="meta">管理员是唯一可执行管理命令/审批/closed-agent 的 QQ；可留空清除（清除后无管理员，fail-closed）。</div>
+      <label>管理员 QQ（ownerQQ，最高权限；多个用逗号分隔）</label>
+      <input type="text" id="ownerQQ" placeholder="123456789, 987654321">
+      <div class="meta">管理员可执行管理命令/审批/使用 closed-agent，多个管理员共享相同权限（逗号分隔，都算管理员）；可留空清除（清除后无管理员，fail-closed）。</div>
       <label>拒绝的群号（黑名单，逗号分隔）</label>
       <input type="text" id="dnGroups" placeholder="">
       <label>拒绝的私聊 QQ（黑名单，逗号分隔）</label>
@@ -3003,7 +3003,9 @@ async function refreshWhitelist() {
     const w = await api('/api/whitelist');
     document.getElementById('wlGroups').value = (w.allow.groups || []).join(', ');
     document.getElementById('wlPrivate').value = (w.allow.private || []).join(', ');
-    document.getElementById('ownerQQ').value = w.ownerQQ != null ? String(w.ownerQQ) : '';
+    document.getElementById('ownerQQ').value = Array.isArray(w.ownerQQs) && w.ownerQQs.length
+      ? w.ownerQQs.join(', ')
+      : (w.ownerQQ != null ? String(w.ownerQQ) : '');
     document.getElementById('dnGroups').value = (w.deny.groups || []).join(', ');
     document.getElementById('dnPrivate').value = (w.deny.private || []).join(', ');
   } catch {}
@@ -4513,7 +4515,9 @@ function updateOverview(status, modeLabel) {
   renderSnowlumaHealth(status.snowluma);
   document.getElementById('metricMode').textContent = modeLabel.replace('模式', '');
   document.getElementById('metricRole').textContent = '角色 · ' + (status.role || '默认人格');
-  document.getElementById('accessSummary').textContent = '管理员 ' + (status.ownerQQ || '未设置') + ' · ' + (status.allowGroups || []).length + ' 个白名单群 · ' + (status.allowPrivate || []).length + ' 位白名单好友';
+  const ownerList = Array.isArray(status.ownerQQs) ? status.ownerQQs : [];
+  const ownerText = ownerList.length ? ownerList.join('、') : (status.ownerQQ || '未设置');
+  document.getElementById('accessSummary').textContent = '管理员 ' + ownerText + ' · ' + (status.allowGroups || []).length + ' 个白名单群 · ' + (status.allowPrivate || []).length + ' 位白名单好友';
   document.getElementById('lastUpdated').textContent = '状态同步于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
   document.getElementById('connectionAlert').hidden = true;
   const silent = status.roleMode === 'silent';

@@ -688,6 +688,46 @@ function normalizeOwnerQQ(value) {
   return n;
 }
 
+// 管理员可以配多个（多个管理员共享最高权限）。接受：单个值、数组，
+// 或用逗号/顿号/分号/空格分隔的字符串（控制台输入框就是一个文本框）。
+// 返回去重后的正整数数组，空值 = []。
+// 任一元素非法即抛错：宁可启动失败，也不要静默降级成「少一个管理员」——
+// 少一个管理员意味着那个人一夜之间失去审批/管理命令权限，很难被发现。
+function normalizeOwnerQQs(value) {
+  if (value === undefined || value === null) return [];
+  const items = Array.isArray(value)
+    ? value
+    : (typeof value === 'string' ? value.split(/[,，、;；\s]+/) : [value]);
+  const out = [];
+  for (const item of items) {
+    const s = String(item ?? '').trim();
+    if (!s) continue;
+    const n = normalizeOwnerQQ(s);
+    if (!out.includes(n)) out.push(n);
+  }
+  return out;
+}
+
+// 权限判定统一走这两个函数，避免各处各自拼「private:<ownerQQ>」
+// ——那样改多管理员时只要漏一处，第二个管理员就在那一处「静默失权」。
+function isOwnerQQIn(cfg, id) {
+  const s = String(id ?? '').trim();
+  if (!s) return false;
+  return (cfg.ownerQQs ?? []).some((n) => String(n) === s);
+}
+
+function isOwnerPrivateKey(cfg, key) {
+  const k = String(key ?? '');
+  if (!k) return false;
+  return (cfg.ownerQQs ?? []).some((n) => k === `private:${n}`);
+}
+
+// 同时维护 ownerQQs（权威列表）与 ownerQQ（主管理员，兼容旧字段/旧代码/展示）。
+function setOwnerQQs(cfg, next) {
+  cfg.ownerQQs = next;
+  cfg.ownerQQ = next.length ? next[0] : null;
+}
+
 // 白名单/黑名单值规范化：只接受字符串或数字数组，非数组按空列表处理（fail-closed 语义由调用方决定）。
 function normalizeIdList(value) {
   if (!Array.isArray(value)) return [];
@@ -696,7 +736,7 @@ function normalizeIdList(value) {
 
 function ignoredSender(id, cfg) {
   const sender = String(id ?? '');
-  if (!sender || sender === String(cfg.ownerQQ ?? '')) return false;
+  if (!sender || isOwnerQQIn(cfg, sender)) return false;
   return Array.isArray(cfg.ignore?.sendQQ) && cfg.ignore.sendQQ.includes(sender);
 }
 
@@ -705,6 +745,8 @@ function loadConfig() {
   const p = path.join(ROOT, 'config.json');
   const file = readJsonSafe(p, null, true);
   if (!file || typeof file !== 'object' || Array.isArray(file)) throw new Error(`配置格式错误：${p}`);
+  // 管理员 QQ 支持多个：config.json 里可以是数字、数字字符串、"1,2" 这样的逗号串，或数组。
+  const ownerQQs = normalizeOwnerQQs(file.ownerQQ);
   const cfg = {
     dsh: {
       baseUrl: 'http://127.0.0.1:3080',
@@ -728,7 +770,9 @@ function loadConfig() {
     sessionCwd: file.sessionCwd ?? '',
     agentPreset: file.agentPreset ?? 'qq-chat',
     workspaceTitle: file.workspaceTitle ?? 'QQ 聊天',
-    ownerQQ: normalizeOwnerQQ(file.ownerQQ),
+    // ownerQQs 是权威列表；ownerQQ 保留为「主管理员」（= ownerQQs[0]）以兼容旧字段与展示。
+    ownerQQ: ownerQQs[0] ?? null,
+    ownerQQs,
     allow: {
       private: normalizeIdList(file.allow?.private ?? file.allow?.privates ?? []),
       groups: normalizeIdList(file.allow?.groups ?? file.allow?.group ?? [])
@@ -2534,7 +2578,7 @@ async function main() {
     const now = new Date();
     const timeLine = `【当前时间】${now.toLocaleString('zh-CN', { hour12: false })}（${Intl.DateTimeFormat().resolvedOptions().timeZone}）`;
     const parts = [timeLine];
-    if (currentMode === 'closed-agent' && currentKey === `private:${String(cfg.ownerQQ ?? '')}`) {
+    if (currentMode === 'closed-agent' && isOwnerPrivateKey(cfg, currentKey)) {
       const st = getSocialV2State(currentKey);
       parts.push(`【私聊媒体工具】key="${currentKey}"；【会话令牌】${st.agentToken}。查看或发送收藏表情时必须带上此 key 和 token；仅限当前管理员私聊。`);
     }
@@ -2553,8 +2597,8 @@ async function main() {
   }
   // 未配置管理员 QQ 时，一串功能会「静默失灵」：审批永远无法被回答（agent 一直等到超时）、
   // 管理命令全部被拒、封闭 agent 模式实际不可达。这里在启动日志里说清楚，避免排查时误判。
-  if (!cfg.ownerQQ) {
-    log('⚠️  未配置 ownerQQ：审批/管理命令/封闭 agent 模式将全部不可用。请在 config.json 或控制台「访问与安全」页填写管理员 QQ');
+  if (!(cfg.ownerQQs ?? []).length) {
+    log('⚠️  未配置 ownerQQ：审批/管理命令/封闭 agent 模式将全部不可用。请在 config.json 或控制台「访问与安全」页填写管理员 QQ（多个用逗号分隔）');
   }
   if (cfg.socialV2?.voice?.allowAbsolutePath === true) {
     // 该开关曾经允许 AI 发送语音库之外的任意本机音频文件（prompt injection 可用来外发文件）。
@@ -3146,7 +3190,8 @@ async function main() {
           const rawOwner = String(rawOwnerValue ?? '').trim();
           if (rawOwner) {
             try {
-              cfg.ownerQQ = normalizeOwnerQQ(rawOwner);
+              // DSH 设置页同样支持多管理员：字段是字符串，"1,2" 即可。
+              setOwnerQQs(cfg, normalizeOwnerQQs(rawOwner));
             } catch (error) {
               log(`DSH settings ownerQQ 无效，已忽略: ${error?.message ?? error}`);
             }
@@ -3191,8 +3236,8 @@ async function main() {
   /** 当前模式是否允许该会话进入 */
   function modeAllowed(key, kind, id, cfg, mode) {
     if (mode === 'closed-agent') {
-      // 封闭 agent 模式：仅 owner 私聊
-      return key === `private:${String(cfg.ownerQQ ?? '')}`;
+      // 封闭 agent 模式：仅管理员私聊（多个管理员都算）
+      return isOwnerPrivateKey(cfg, key);
     }
     // chat / reserved / reserved2（仿真模式，暂同 chat 白名单）
     return allowed(kind, id, cfg);
@@ -3243,7 +3288,7 @@ async function main() {
   }
 
   function sessionPolicy(key) {
-    return JSON.stringify([currentMode, modePreset(key, currentMode, cfg) ?? '', currentMode === 'closed-agent' ? cfg.ownerQQ : null]);
+    return JSON.stringify([currentMode, modePreset(key, currentMode, cfg) ?? '', currentMode === 'closed-agent' ? (cfg.ownerQQs ?? []).join(',') || null : null]);
   }
 
   function isCurrentSession(key, sessionId) {
@@ -4048,6 +4093,7 @@ async function main() {
             roleMode: rs.mode ?? 'active',
             dshReady,
             ownerQQ: cfg.ownerQQ ?? null,
+            ownerQQs: cfg.ownerQQs ?? [],
             allowGroups: cfg.allow?.groups ?? [],
             allowPrivate: cfg.allow?.private ?? [],
             socialV2Paused: socialV2.paused,
@@ -4631,7 +4677,7 @@ async function main() {
         if (req.method === 'GET' && url.pathname === '/api/sessions') {
           const list = [];
           for (const [key, sessionId] of Object.entries(state.sessions)) {
-            list.push({ key, sessionId, owner: key === `private:${String(cfg.ownerQQ ?? '')}` });
+            list.push({ key, sessionId, owner: isOwnerPrivateKey(cfg, key) });
           }
           sendJson({ sessions: list });
           return;
@@ -4653,7 +4699,9 @@ async function main() {
         }
         // ── 白名单可视化编辑（写 config.json + 热更新内存） ───────────────────
         if (req.method === 'GET' && url.pathname === '/api/whitelist') {
-          sendJson({ allow: cfg.allow ?? { private: [], groups: [] }, deny: cfg.deny ?? { private: [], groups: [] }, ownerQQ: cfg.ownerQQ ?? null });
+          const ownerQQs = cfg.ownerQQs ?? [];
+          // ownerQQ 给控制台输入框直接用（逗号串），ownerQQs 给需要列表的调用方。
+          sendJson({ allow: cfg.allow ?? { private: [], groups: [] }, deny: cfg.deny ?? { private: [], groups: [] }, ownerQQ: ownerQQs.join(',') || null, ownerQQs });
           return;
         }
         if (req.method === 'POST' && url.pathname === '/api/whitelist') {
@@ -4670,11 +4718,11 @@ async function main() {
             private: toNum(body.deny?.private) ?? (file.deny?.private ?? []),
             groups: toNum(body.deny?.groups) ?? (file.deny?.groups ?? [])
           };
-          // 管理员 QQ 可在控制台输入；空值=清除管理员（fail-closed），非法值拒绝写入。
-          let ownerQQ = cfg.ownerQQ ?? null;
+          // 管理员 QQ 可在控制台输入（多个用逗号分隔）；空值=清除管理员（fail-closed），非法值拒绝写入。
+          let ownerQQs = cfg.ownerQQs ?? [];
           if (body.ownerQQ !== undefined) {
             try {
-              ownerQQ = normalizeOwnerQQ(body.ownerQQ);
+              ownerQQs = normalizeOwnerQQs(body.ownerQQ);
             } catch (error) {
               sendJson({ ok: false, error: error?.message ?? 'ownerQQ 无效' }, 400);
               return;
@@ -4682,14 +4730,15 @@ async function main() {
           }
           file.allow = allow;
           file.deny = deny;
-          file.ownerQQ = ownerQQ;
+          // 单值写数字、多值写数组：config.json 手工看还是「一个号」时最直观。
+          file.ownerQQ = ownerQQs.length === 0 ? null : (ownerQQs.length === 1 ? ownerQQs[0] : ownerQQs);
           atomicWriteJson(configFile, file);
           cfg.allow = { private: allow.private, groups: allow.groups };
           cfg.deny = { private: deny.private, groups: deny.groups };
-          cfg.ownerQQ = ownerQQ;
+          setOwnerQQs(cfg, ownerQQs);
           reconcileSessionPolicies();
-          log(`控制台：白名单已更新（群: ${allow.groups.join(',') || '无'}，私聊: ${allow.private.join(',') || '无'}，管理员: ${ownerQQ ?? '未设置'}）`);
-          sendJson({ ok: true, allow, deny, ownerQQ });
+          log(`控制台：白名单已更新（群: ${allow.groups.join(',') || '无'}，私聊: ${allow.private.join(',') || '无'}，管理员: ${ownerQQs.join(',') || '未设置'}）`);
+          sendJson({ ok: true, allow, deny, ownerQQ: ownerQQs.join(',') || null, ownerQQs });
           return;
         }
 
@@ -7038,8 +7087,8 @@ async function main() {
           appendFeedbackEntry({ id: Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8), key, level, message, time: new Date().toISOString() });
           log(`[reserved2] AI 反馈 (${key}) [${level}]: ${message.slice(0, 80)}`);
           appendActivity(`${key} [reserved2] AI 反馈 [${level}]：${message.slice(0, 80)}`);
-          if (cfg.socialV2?.feedback?.notifyOwnerOnError && level === 'error' && cfg.ownerQQ) {
-            log(`[reserved2] 错误级反馈，可通知 owner ${cfg.ownerQQ}（当前仅记录日志）`);
+          if (cfg.socialV2?.feedback?.notifyOwnerOnError && level === 'error' && (cfg.ownerQQs ?? []).length) {
+            log(`[reserved2] 错误级反馈，可通知 owner ${(cfg.ownerQQs ?? []).join(',')}（当前仅记录日志）`);
           }
           sendJson({ ok: true, key, level, message });
           return;
@@ -8808,7 +8857,7 @@ async function main() {
   // 审计范围：closed-agent 仅对 owner 私聊跳过；其余模式/会话一律审计
   function shouldAuditKey(key) {
     if (currentMode === 'closed-agent') {
-      return !(key === `private:${String(cfg.ownerQQ ?? '')}`);
+      return !isOwnerPrivateKey(cfg, key);
     }
     return true;
   }
@@ -8836,7 +8885,7 @@ async function main() {
   // 静默模式：除 owner 私聊外，不发送任何在途 AI 回复。
   function shouldBlockSilentReply(key) {
     const roleState = readRoleState();
-    return roleState.mode === 'silent' && key !== `private:${String(cfg.ownerQQ ?? '')}`;
+    return roleState.mode === 'silent' && !isOwnerPrivateKey(cfg, key);
   }
 
   async function reportTurnFailure(key, kind, error, notify = true) {
@@ -10917,7 +10966,7 @@ async function main() {
       tail: truncateTextTail(String(plainContent ?? textContent), 200),
       quoteTargetIsSelf: !!quoteTargetIsSelf,
       isOwner: !!isOwner,
-      ownerLabel: isOwner ? `管理员（ownerQQ ${cfg.ownerQQ ?? ''}）` : '',
+      ownerLabel: isOwner ? `管理员（ownerQQ ${userId != null ? String(userId) : ''}）` : '',
       isSelf: false,
       media: safeMedia,
       hasMedia: safeMedia.length > 0,
@@ -10965,7 +11014,7 @@ async function main() {
       kind: 'poke',
       quoteTargetIsSelf: !!targetIsSelf,
       isOwner: !!isOwner,
-      ownerLabel: isOwner ? `管理员（ownerQQ ${cfg.ownerQQ ?? ''}）` : '',
+      ownerLabel: isOwner ? `管理员（ownerQQ ${userId != null ? String(userId) : ''}）` : '',
       isSelf: false,
       media: [],
       hasMedia: false,
@@ -11958,7 +12007,7 @@ async function main() {
     const quoteTargetIsSelf = await isQuoteTargetSelf(event.message ?? [], kind, id, event.self_id);
     if (!isSessionAllowedInCurrentMode(key)) return;
     if (!plainContent && !quoteTargetIsSelf) return;
-    const isOwner = String(event.user_id) === String(cfg.ownerQQ ?? '');
+    const isOwner = isOwnerQQIn(cfg, event.user_id);
     const roleState = readRoleState();
 
     // ── 插件闸门 ────────────────────────────────────────────────────────────
@@ -12430,7 +12479,7 @@ async function main() {
       } catch {}
     }
     const targetIsSelf = !!targetId && selfId != null && String(targetId) === String(selfId);
-    const isOwner = String(senderId) === String(cfg.ownerQQ ?? '');
+    const isOwner = isOwnerQQIn(cfg, senderId);
     const msg = appendSocialV2Poke(key, {
       sender,
       userId: senderId || null,

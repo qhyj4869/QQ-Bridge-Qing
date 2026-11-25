@@ -61,7 +61,7 @@ Edit `config.json` and check at least these fields:
 | `dsh.provider` / `model` / `reasoningEffort` | Provider, model, and reasoning effort; use an effort advertised by the DSH model catalog, or `none` to omit the field and follow the model default |
 | `snowluma.wsUrl` / `httpUrl` | OneBot WebSocket / HTTP addresses, for example `ws://127.0.0.1:3001` / `http://127.0.0.1:3000`; keep the ports separate |
 | `snowluma.accessToken` / `homeDir` | Your token and SnowLuma installation directory; when HTTP and WS use different tokens, the bridge must be able to discover both from that directory |
-| `ownerQQ` | Your administrator QQ ID |
+| `ownerQQ` | Your administrator QQ ID. Several admins: comma-separated (`"123,456"`) or an array (`[123,456]`); all get the same rights |
 | `allow.private` / `allow.groups` | Allowed QQ IDs / group IDs; empty allowlists accept no conversations by default |
 
 When running on the same machine, normally leave `dsh.authToken` empty so the bridge authenticates using local DSH credentials. See the [setup guide](docs/guides/DSH_SETUP.md) for details and troubleshooting.

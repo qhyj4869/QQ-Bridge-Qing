@@ -138,8 +138,15 @@ try {
   });
 
   await test('Whitelist numeric parsing and security contracts', async () => {
-    for (const [id, value] of Object.entries({ wlGroups: '123456789，100003', wlPrivate: '100001 100002', dnGroups: '800001,800002', dnPrivate: '900001', ownerQQ: '100001' })) await fill(id, value);
-    assert.deepEqual(await clickWrite('#wlSave', '/api/whitelist'), { allow: { private: [100001, 100002], groups: [123456789, 100003] }, deny: { private: [900001], groups: [800001, 800002] }, ownerQQ: '100001' });
+    // 管理员支持多个：访问页列出全部管理员，概览摘要也列出全部（不是只显示第一个）。
+    await navigate('access');
+    assert.equal(await (await reveal('#ownerQQ')).inputValue(), '100001, 100002', '管理员输入框必须显示全部管理员');
+    await navigate('overview');
+    assert.match(await (await reveal('#accessSummary')).textContent(), /管理员 100001、100002 ·/, '概览摘要必须列出全部管理员');
+    await navigate('access');
+    // 管理员支持多个：输入框里是逗号分隔的列表，原始字符串直接交给服务端解析。
+    for (const [id, value] of Object.entries({ wlGroups: '123456789，100003', wlPrivate: '100001 100002', dnGroups: '800001,800002', dnPrivate: '900001', ownerQQ: '100001, 100002' })) await fill(id, value);
+    assert.deepEqual(await clickWrite('#wlSave', '/api/whitelist'), { allow: { private: [100001, 100002], groups: [123456789, 100003] }, deny: { private: [900001], groups: [800001, 800002] }, ownerQQ: '100001, 100002' });
     await check('secInterceptNotify', false);
     assert.deepEqual(await clickWrite('#secSave', '/api/security'), { interceptNotify: false });
   });

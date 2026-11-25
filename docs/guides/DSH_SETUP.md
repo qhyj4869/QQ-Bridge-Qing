@@ -61,7 +61,7 @@ DSH 0.2.2 起上游要求 Node.js **≥24.9**；桥接程序本身仍兼容 `>=2
    - `snowluma.wsUrl` / `httpUrl`（例如 `ws://127.0.0.1:3001` / `http://127.0.0.1:3000`，分别对应 OneBot WebSocket 与 HTTP API 端口）
    - `snowluma.accessToken`
    - `dsh.authToken`（通常留空：桥接优先使用本机 DSH 持久化签名密钥生成会话 Cookie，不依赖 guard 日志；旧启动日志仅作为兼容兜底）
-   - `ownerQQ`
+   - `ownerQQ`（管理员 QQ；有两三个管理员时用逗号分隔，例如 `"123456,789012"`）
    - `allow.private` / `allow.groups`
 
 4. **运行 DSH 端安装脚本**：

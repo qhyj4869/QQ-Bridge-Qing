@@ -59,7 +59,7 @@ export default function setup(api) {
 | `api.send(key, text, opts?)` | 发一条 QQ 消息（走主链路 `sendToQQ`） |
 | `api.sendVoice(key, file, opts?)` | 发一条语音（走桥接语音通道，见下） |
 | `api.store` | 插件私有持久化：`get/set/delete/all/clear`，落在 `state/plugins/<name>.json` |
-| `api.bridge` | 只读信息：`ownerQQ`、`consolePort`、`pluginsDir` |
+| `api.bridge` | 只读信息：`ownerQQ`（主管理员）、`ownerQQs`（全部管理员）、`consolePort`、`pluginsDir` |
 
 ### 事件（`api.on`）
 
@@ -84,7 +84,7 @@ export default function setup(api) {
   text,              // 含引用上下文的完整文本
   plain,             // 只有本条消息自己的文字（判断命令/指向性用它）
   media,             // 媒体段
-  isOwner            // 是否管理员（ownerQQ）
+  isOwner            // 是否管理员（cfg.ownerQQs 中任一）
 }
 ```
 
