@@ -548,6 +548,40 @@ export function createPluginHost({ root, stateDir, config, logger }) {
     list: () => inventory.map((i) => ({ ...i })),
     names: () => [...loaded.keys()],
     commands: () => [...commands.keys()],
+    /**
+     * 控制台用的只读快照：清单 + 命令 + 每个插件挂了哪些钩子。
+     * 只含可序列化的描述，不含 handler 函数本身（别把实现漏给前端）。
+     */
+    describe() {
+      const unique = [...new Set([...commands.values()])];
+      const pluginOf = (p) => ({
+        ...p,
+        commands: unique.filter((e) => e.plugin === p.name).flatMap((e) => e.def.names ?? [e.def.name]),
+        filters: {
+          incoming: incomingFilters.filter((f) => f.plugin === p.name).length,
+          outgoing: outgoingFilters.filter((f) => f.plugin === p.name).length
+        },
+        events: [...listeners].filter(([, arr]) => arr.some((a) => a.plugin === p.name)).map(([evt]) => evt)
+      });
+      return {
+        enabled: cfgPlugins.enabled !== false,
+        loaded: loadedOnce,
+        dir: path.relative(root, pluginsDir) || '.',
+        counts: {
+          total: inventory.length,
+          loaded: inventory.filter((i) => i.ok).length,
+          failed: inventory.filter((i) => !i.ok).length
+        },
+        plugins: inventory.map(pluginOf),
+        commands: unique.map((e) => ({
+          name: e.def.name,
+          aliases: (e.def.names ?? []).filter((n) => n !== e.def.name),
+          plugin: e.plugin,
+          ownerOnly: e.def.ownerOnly !== false,
+          description: String(e.def.description ?? '')
+        }))
+      };
+    },
     get dir() { return pluginsDir; },
     /** 关停：先发事件让插件收尾，再卸载。幂等。 */
     async close() {

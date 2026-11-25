@@ -1775,6 +1775,7 @@ button:active:not(:disabled) {
       <button data-view="usage" class="nav-item"><span class="nav-icon" aria-hidden="true">◧</span>令牌与花费</button>
       <button data-view="access" class="nav-item"><span class="nav-icon" aria-hidden="true">⊙</span>访问与安全</button>
       <button data-view="operations" class="nav-item"><span class="nav-icon" aria-hidden="true">⌘</span>调试与运维</button>
+      <button data-view="plugins" class="nav-item"><span class="nav-icon" aria-hidden="true">⌗</span>插件</button>
       <button data-view="reference" class="nav-item"><span class="nav-icon" aria-hidden="true">ⓘ</span>工具参考</button>
     </nav>
     <div class="sidebar-bottom"><span class="local-dot"></span>本地控制台<small>QQ ↔ DeepSeek Harness</small></div>
@@ -2417,6 +2418,18 @@ button:active:not(:disabled) {
           <span class="meta" id="slangConfigMsg"></span>
         </div>
       </details>
+    </section>
+<section id="section-plugins" data-page="plugins" class="card span-all">
+      <h2 data-note="以当前进程为准">桥接插件</h2>
+      <div class="meta">插件是桥接进程侧的扩展（目录 <code>plugins-bridge/</code>）：可以改写或拦截消息、注册斜杠命令、监听桥接事件。改完插件文件需要重启桥接才会生效，这里显示的是正在运行的进程里的真实状态。</div>
+      <div class="row" style="margin-top:10px">
+        <button id="pluginsRefreshBtn">重新读取</button>
+        <span class="meta" id="pluginsSummary">正在读取…</span>
+      </div>
+      <div id="pluginsTable" class="tool-log-table"><span class="meta">加载中…</span></div>
+      <h2 style="margin-top:18px">斜杠命令</h2>
+      <div class="meta">命令在入站闸门最前面匹配，命中后<b>不会</b>进入 AI 链路（不消耗 token）。标记「仅主人」的命令被其他群友触发时会被静默忽略。</div>
+      <div id="pluginsCommands" class="tool-log-table"><span class="meta">加载中…</span></div>
     </section>
 <section id="section-reference" data-page="reference" class="card span-all">
       <h2>DSH 侧 MCP 工具</h2>
@@ -4441,6 +4454,7 @@ const consolePages = {
   usage: ['令牌与花费', '每一次思考，都算得清楚。', '实时查看 AI 的 token 消耗与花费，可下钻到每个群、每个好友、每一轮对话。'],
   access: ['访问与安全', '明确边界，安心连接。', '管理允许对话的对象、管理员权限与控制台访问凭证。'],
   operations: ['调试与运维', '让桥接，始终井然有序。', '测试消息、引导 AI，或维护桥接进程与会话工作区。'],
+  plugins: ['插件系统', '让桥接，按你的方式生长。', '查看桥接进程侧已经加载了哪些插件、它们注册了哪些斜杠命令与钩子，以及有没有插件加载失败。'],
   reference: ['工具参考', '每一种能力，都清晰可见。', '查看桥接提供给 DSH 的 MCP 工具与用途。']
 };
 let currentConsolePage = 'overview';
@@ -4470,6 +4484,8 @@ function setConsolePage(page, { updateHash = true, focus = false, target = '' } 
   closeConsoleSearch();
   // 语音库按需加载：进入二代仿真页时才探测（避免每次开控制台都压网关）。
   if (page === 'social-v2' && typeof loadVoiceLibrary === 'function') loadVoiceLibrary();
+  // 插件状态只在进页时读一次：它是进程启动时的快照，轮询没有意义。
+  if (page === 'plugins' && typeof refreshPlugins === 'function') refreshPlugins();
   if (focus) {
     document.getElementById('mainContent').focus({ preventScroll: true });
     document.getElementById(target || 'mainContent')?.scrollIntoView({ block: 'start', behavior: 'instant' });
@@ -5051,6 +5067,67 @@ document.getElementById('usageClear').addEventListener('click', async () => {
   document.getElementById('usageTurns').dataset.loaded = '';
   refreshUsage();
   refreshUsageRecent();
+});
+
+// ── 插件页：读桥接进程里的真实插件清单（只读，没有副作用） ──
+async function refreshPlugins() {
+  const table = document.getElementById('pluginsTable');
+  if (!table) return;
+  const summary = document.getElementById('pluginsSummary');
+  let r;
+  try {
+    r = await api('/api/plugins');
+  } catch (error) {
+    table.innerHTML = `<span class="meta err">读取失败：${esc(error?.message || error)}</span>`;
+    if (summary) summary.textContent = '读取失败';
+    return;
+  }
+  if (!r || r.ok !== true) {
+    const why = r?.error || '插件系统未启用';
+    table.innerHTML = `<span class="meta err">${esc(why)}</span>`;
+    const box = document.getElementById('pluginsCommands');
+    if (box) box.innerHTML = '<span class="meta">—</span>';
+    if (summary) summary.textContent = why;
+    return;
+  }
+  const c = r.counts || {};
+  if (summary) summary.textContent = `${r.enabled ? '已启用' : '已禁用'} · 目录 ${r.dir || 'plugins-bridge'} · 加载 ${c.loaded ?? 0}/${c.total ?? 0}${c.failed ? `（${c.failed} 个失败）` : ''}`;
+  if (!(r.plugins || []).length) {
+    table.innerHTML = '<span class="meta">插件目录里没有可加载的插件（放一个目录或 &lt;name&gt;.mjs 进去，然后重启桥接）</span>';
+  } else {
+    const rows = r.plugins.map((p) => {
+      const state = p.ok
+        ? '<span class="pill g">运行中</span>'
+        : (p.enabled === false ? '<span class="pill">已禁用</span>' : '<span class="pill r">加载失败</span>');
+      const hooks = [
+        p.filters?.incoming ? `入站闸门 ×${p.filters.incoming}` : '',
+        p.filters?.outgoing ? `出站闸门 ×${p.filters.outgoing}` : '',
+        ...(p.events || [])
+      ].filter(Boolean).join(' · ') || '—';
+      const cmds = (p.commands || []).map((n) => '/' + n).join(' ') || '—';
+      const note = [p.description, p.error ? `错误：${p.error}` : ''].filter(Boolean).map(esc).join('<br>') || '—';
+      return `<tr><td><b>${esc(p.name)}</b></td><td>${esc(p.version || '—')}</td><td>${state}</td><td>${note}</td><td>${esc(cmds)}</td><td>${esc(hooks)}</td><td class="meta">${esc(p.source || '—')}</td></tr>`;
+    }).join('');
+    table.innerHTML = `<table><thead><tr><th>插件</th><th>版本</th><th>状态</th><th>说明</th><th>命令</th><th>钩子</th><th>来源</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
+  const cmdBox = document.getElementById('pluginsCommands');
+  if (!cmdBox) return;
+  if (!(r.commands || []).length) {
+    cmdBox.innerHTML = '<span class="meta">当前没有注册任何斜杠命令</span>';
+    return;
+  }
+  const cmdRows = r.commands.map((cmd) => {
+    const alias = (cmd.aliases || []).length
+      ? ` <span class="meta">别名 ${cmd.aliases.map((a) => '/' + esc(a)).join(' ')}</span>`
+      : '';
+    const perm = cmd.ownerOnly ? '<span class="pill b">仅主人</span>' : '<span class="pill">所有人</span>';
+    return `<tr><td><code>/${esc(cmd.name)}</code>${alias}</td><td>${esc(cmd.plugin)}</td><td>${perm}</td><td>${esc(cmd.description || '—')}</td></tr>`;
+  }).join('');
+  cmdBox.innerHTML = `<table><thead><tr><th>命令</th><th>插件</th><th>权限</th><th>说明</th></tr></thead><tbody>${cmdRows}</tbody></table>`;
+}
+document.getElementById('pluginsRefreshBtn')?.addEventListener('click', () => {
+  refreshPlugins();
+  showConsoleToast('插件状态已刷新');
 });
 
 setConsolePage(location.hash.slice(1), { updateHash:false });

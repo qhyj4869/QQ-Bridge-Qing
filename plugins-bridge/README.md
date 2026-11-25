@@ -158,4 +158,4 @@ node scripts/test-plugins.mjs
 tail -f state/bridge.log | grep '\[plugin\]'
 ```
 
-宿主也提供了 `plugins.reload()`（带 mtime 查询串重新导入，绕过 ESM 缓存），方便开发时热重载；命令行入口尚未接到控制台，需要时可在控制台模块里调。
+宿主也提供了 `plugins.reload()`（带 mtime 查询串重新导入，绕过 ESM 缓存），方便开发时热重载；控制台「管理 › 插件」页展示当前进程里的插件清单与命令（数据来自只读接口 `GET /api/plugins`），改完插件后重启桥接即可生效。

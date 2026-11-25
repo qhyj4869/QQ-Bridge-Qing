@@ -4030,6 +4030,16 @@ async function main() {
           });
           return;
         }
+        if (req.method === 'GET' && url.pathname === '/api/plugins') {
+          // 插件清单属于运维观测：带 x-agent-token 的会话级主体在上面就被拦成 403 了。
+          if (!pluginHost) { sendJson({ ok: false, error: '插件系统未启用（config.plugins.enabled=false）' }); return; }
+          try {
+            sendJson({ ok: true, ...pluginHost.describe() });
+          } catch (error) {
+            sendJson({ ok: false, error: `读取插件信息失败：${error?.message ?? error}` });
+          }
+          return;
+        }
         if (req.method === 'GET' && url.pathname === '/api/presets') {
           let presets = [];
           try {
