@@ -4114,6 +4114,69 @@ async function main() {
           }
           return;
         }
+        if (req.method === 'POST' && url.pathname === '/api/plugins') {
+          // 运维操作：改单个插件的开关/超时/配置，并让它当场重新装载（不必重启桥接）。
+          // 带 x-agent-token 的会话级主体在上面就被拦成 403 了。
+          if (!pluginHost) { sendJson({ ok: false, error: '插件系统未启用（config.plugins.enabled=false）' }, 400); return; }
+          const body = await readBody();
+          const name = String(body.name ?? '').trim();
+          if (!name) { sendJson({ ok: false, error: '缺少 name' }, 400); return; }
+          let known = null;
+          try { known = pluginHost.describe().plugins.find((item) => item.name === name) ?? null; } catch {}
+          if (!known) { sendJson({ ok: false, error: `插件不存在：${name}` }, 404); return; }
+
+          const reloadOnly = body.action === 'reload';
+          // 只认明确出现的字段：面板上按「停用」时不该顺手把插件配置清空。
+          const patch = {};
+          if (!reloadOnly) {
+            if (Object.hasOwn(body, 'enabled')) patch.enabled = body.enabled;
+            if (Object.hasOwn(body, 'timeoutMs')) patch.timeoutMs = body.timeoutMs;
+            if (Object.hasOwn(body, 'options')) patch.options = body.options;
+          }
+          if (!reloadOnly && !Object.keys(patch).length) {
+            sendJson({ ok: false, error: '没有要应用的改动' }, 400);
+            return;
+          }
+          // 先校验再写盘：非法值（比如 timeoutMs 填成 "abc"、options 传了数组）绝不能落到 config.json，
+          // 否则下次重启会因为一份坏配置起不来插件 —— 面板反而成了故障源。
+          try { pluginHost.validateEntryPatch(patch); }
+          catch (error) { sendJson({ ok: false, error: error?.message ?? '参数无效' }, 400); return; }
+
+          // 纯重载不碰磁盘：patch 为空，写盘只会把文件重排一遍（还可能顺手把别处的格式改掉）。
+          if (!reloadOnly) {
+            const configFile = path.join(ROOT, 'config.json');
+            let file;
+            try { file = readConfigObject(configFile); }
+            catch (error) { sendJson({ ok: false, error: `config.json 读取失败，已放弃写入：${error?.message ?? error}` }, 500); return; }
+            const pluginsFile = file.plugins && typeof file.plugins === 'object' && !Array.isArray(file.plugins) ? file.plugins : {};
+            const entriesFile = pluginsFile.entries && typeof pluginsFile.entries === 'object' && !Array.isArray(pluginsFile.entries) ? pluginsFile.entries : {};
+            const prevEntry = entriesFile[name] && typeof entriesFile[name] === 'object' ? entriesFile[name] : {};
+            const nextEntry = { ...prevEntry, ...patch };
+            for (const [key, value] of Object.entries(nextEntry)) {
+              if (value === null || value === undefined) delete nextEntry[key];
+            }
+            entriesFile[name] = nextEntry;
+            pluginsFile.entries = entriesFile;
+            file.plugins = pluginsFile;
+            try { atomicWriteJson(configFile, file); }
+            catch (error) { sendJson({ ok: false, error: `config.json 写入失败：${error?.message ?? error}` }, 500); return; }
+          }
+
+          let applied;
+          try { applied = await pluginHost.applyEntry(name, patch); }
+          catch (error) { sendJson({ ok: false, error: `应用失败：${error?.message ?? error}` }, 400); return; }
+          log(`控制台：插件 ${name} ${reloadOnly ? '已重载' : `已更新（${Object.keys(patch).join(', ')}）`}`);
+          let current = null;
+          try { current = pluginHost.describe().plugins.find((item) => item.name === name) ?? null; } catch {}
+          sendJson({
+            ok: true,
+            name,
+            action: reloadOnly ? 'reload' : 'save',
+            entry: applied.entry,
+            plugin: current
+          });
+          return;
+        }
         if (req.method === 'GET' && url.pathname === '/api/presets') {
           let presets = [];
           try {

@@ -12,7 +12,12 @@
 export const meta = {
   name: 'echo',
   version: '1.0.0',
-  description: '示例插件：/echo 回显 + /pluginstat 计数'
+  description: '示例插件：/echo 回显 + /pluginstat 计数',
+  // 默认值声明：控制台的「配置」表单就是照这份键值生成的（布尔→开关，数字→数字框…）。
+  // 插件仍然只读 api.config（= config.plugins.entries.echo.options），这里的默认值不参与运行时合并。
+  options: {
+    verbose: false
+  }
 };
 
 export default function setup(api) {

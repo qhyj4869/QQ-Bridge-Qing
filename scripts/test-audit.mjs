@@ -25,6 +25,8 @@ const tests = [
   'test-md-to-plain.mjs', 'test-slang-learn.mjs', 'test-mux-reconnect.mjs',
   // 插件宿主：发现/加载/跳过坏插件、入站与出站闸门、斜杠命令权限、插件私有存储。
   'test-plugins.mjs',
+  // 控制台插件管理接口：开关/超时/options 热重载、非法值不落盘、会话主体 403。
+  'test-plugin-admin.mjs',
   // 语音插件：命中概率/冷却、语音库与 TTS 两条来源、发送失败退回文字、管理命令。
   'test-voice-chance.mjs',
   // 多管理员（两个 ownerQQ）：配置解析、closed-agent/挂起审批等全部判定点、

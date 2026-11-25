@@ -24,6 +24,10 @@ import { pathToFileURL } from 'node:url';
 
 /** 过滤器默认超时：超过就当「这个插件这次没说话」，绝不让主链路停在等插件上。 */
 const DEFAULT_TIMEOUT_MS = 5000;
+// 控制台能改的超时范围与配置体积上限：给一个明确的边界，别让一次误填把所有插件搞成"永远超时"。
+const MIN_TIMEOUT_MS = 100;
+const MAX_TIMEOUT_MS = 600000;
+const MAX_OPTIONS_BYTES = 64 * 1024;
 
 // ───────────────────────────────────────── 小工具 ─────────────────────────────────────────
 
@@ -82,7 +86,10 @@ export function createPluginHost({ root, stateDir, config, logger }) {
   const dirSetting = String(cfgPlugins.dir || 'plugins-bridge');
   const pluginsDir = path.isAbsolute(dirSetting) ? dirSetting : path.join(root, dirSetting);
   const storeDir = path.join(stateDir, 'plugins');
-  const entriesCfg = cfgPlugins.entries && typeof cfgPlugins.entries === 'object' ? cfgPlugins.entries : {};
+  // entries 必须是 cfgPlugins 上的**同一个对象**：控制台改插件配置时要热更新到运行中的 cfg，
+  // 而不是改一份游离的副本（那样「保存成功但行为没变」会非常难查）。
+  if (!cfgPlugins.entries || typeof cfgPlugins.entries !== 'object') cfgPlugins.entries = {};
+  const entriesCfg = cfgPlugins.entries;
 
   /** name -> 已加载插件运行时 */
   const loaded = new Map();
@@ -341,6 +348,96 @@ export function createPluginHost({ root, stateDir, config, logger }) {
     return found;
   }
 
+  /** 把 inventory 里某个插件的条目摘掉（重新装载前用；停用后的条目也在这里重建） */
+  function dropInventoryOf(name) {
+    const i = inventory.findIndex((item) => item.name === name);
+    if (i >= 0) inventory.splice(i, 1);
+  }
+
+  /**
+   * 载入单个候选插件。启动时的 load()（全量）与控制台的 applyEntry()（单个开/关/改配置）
+   * 共用这一条路径 —— 两套装载逻辑迟早会走偏，而走偏的后果是「面板显示运行中，实际没装上」。
+   */
+  async function installCandidate(cand) {
+    const name = cand.name;
+    const entryCfg = entriesCfg[name] ?? {};
+    if (cand.error) {
+      const item = { name, ok: false, error: cand.error };
+      inventory.push(item);
+      log(`⚠️ ${name}：${cand.error}`);
+      return item;
+    }
+    if (entryCfg.enabled === false) {
+      const item = { name, ok: false, enabled: false };
+      inventory.push(item);
+      log(`跳过已禁用插件：${name}`);
+      return item;
+    }
+
+    const timeoutMs = Number.isFinite(entryCfg.timeoutMs) && entryCfg.timeoutMs > 0
+      ? Math.floor(entryCfg.timeoutMs)
+      : DEFAULT_TIMEOUT_MS;
+
+    let mod;
+    try {
+      // 带 mtime 查询串：reload 时能拿到新模块，而不是命中 ESM 缓存
+      const bust = `?v=${Date.now()}`;
+      mod = await import(pathToFileURL(cand.entryFile).href + bust);
+    } catch (error) {
+      const item = { name, ok: false, error: `导入失败：${error?.message ?? error}` };
+      inventory.push(item);
+      log(`⚠️ 插件 ${name} 导入失败（已跳过）：${error?.stack ?? error?.message ?? error}`);
+      return item;
+    }
+
+    const setupFn = mod.default ?? mod.setup;
+    if (typeof setupFn !== 'function') {
+      const item = { name, ok: false, error: '没有 default/setup 导出函数' };
+      inventory.push(item);
+      log(`⚠️ 插件 ${name} 缺少 setup 导出（已跳过）`);
+      return item;
+    }
+
+    const meta = mod.meta && typeof mod.meta === 'object' ? mod.meta : {};
+    const plugin = {
+      name,
+      meta,
+      version: String(meta.version ?? cand.manifest?.version ?? '0.0.0'),
+      description: String(meta.description ?? cand.manifest?.description ?? ''),
+      timeoutMs,
+      options: entryCfg.options ?? {},
+      entryFile: cand.entryFile,
+      teardown: null,
+      error: null
+    };
+
+    const api = buildApi(plugin);
+    // 记录该插件注册了什么，卸载时按 plugin 名扫掉
+    const r = await guardedCall(`${name}.setup`, () => setupFn(api), timeoutMs * 4);
+    if (!r.ok) {
+      plugin.error = r.error;
+      const item = { name, ok: false, version: plugin.version, error: r.error };
+      inventory.push(item);
+      log(`⚠️ 插件 ${name} 初始化失败（已跳过）：${r.error}`);
+      // 初始化失败时它可能已经注册了一半，全部撤掉
+      removeRegistrationsOf(name);
+      return item;
+    }
+    if (r.value && typeof r.value.stop === 'function') plugin.teardown = r.value.stop;
+    if (r.value && typeof r.value === 'function') plugin.teardown = r.value;
+
+    loaded.set(name, plugin);
+    const item = {
+      name,
+      ok: true,
+      version: plugin.version,
+      description: plugin.description,
+      source: path.relative(root, cand.entryFile)
+    };
+    inventory.push(item);
+    return item;
+  }
+
   async function load() {
     if (loadedOnce) await unload();
     inventory = [];
@@ -358,78 +455,7 @@ export function createPluginHost({ root, stateDir, config, logger }) {
       return inventory;
     }
 
-    for (const cand of candidates) {
-      const name = cand.name;
-      const entryCfg = entriesCfg[name] ?? {};
-      if (cand.error) {
-        inventory.push({ name, ok: false, error: cand.error });
-        log(`⚠️ ${name}：${cand.error}`);
-        continue;
-      }
-      if (entryCfg.enabled === false) {
-        inventory.push({ name, ok: false, enabled: false });
-        log(`跳过已禁用插件：${name}`);
-        continue;
-      }
-
-      const timeoutMs = Number.isFinite(entryCfg.timeoutMs) && entryCfg.timeoutMs > 0
-        ? Math.floor(entryCfg.timeoutMs)
-        : DEFAULT_TIMEOUT_MS;
-
-      let mod;
-      try {
-        // 带 mtime 查询串：reload 时能拿到新模块，而不是命中 ESM 缓存
-        const bust = `?v=${Date.now()}`;
-        mod = await import(pathToFileURL(cand.entryFile).href + bust);
-      } catch (error) {
-        inventory.push({ name, ok: false, error: `导入失败：${error?.message ?? error}` });
-        log(`⚠️ 插件 ${name} 导入失败（已跳过）：${error?.stack ?? error?.message ?? error}`);
-        continue;
-      }
-
-      const setupFn = mod.default ?? mod.setup;
-      if (typeof setupFn !== 'function') {
-        inventory.push({ name, ok: false, error: '没有 default/setup 导出函数' });
-        log(`⚠️ 插件 ${name} 缺少 setup 导出（已跳过）`);
-        continue;
-      }
-
-      const meta = mod.meta && typeof mod.meta === 'object' ? mod.meta : {};
-      const plugin = {
-        name,
-        meta,
-        version: String(meta.version ?? cand.manifest?.version ?? '0.0.0'),
-        description: String(meta.description ?? cand.manifest?.description ?? ''),
-        timeoutMs,
-        options: entryCfg.options ?? {},
-        entryFile: cand.entryFile,
-        teardown: null,
-        error: null
-      };
-
-      const api = buildApi(plugin);
-      // 记录该插件注册了什么，卸载时按 plugin 名扫掉
-      const r = await guardedCall(`${name}.setup`, () => setupFn(api), timeoutMs * 4);
-      if (!r.ok) {
-        plugin.error = r.error;
-        inventory.push({ name, ok: false, version: plugin.version, error: r.error });
-        log(`⚠️ 插件 ${name} 初始化失败（已跳过）：${r.error}`);
-        // 初始化失败时它可能已经注册了一半，全部撤掉
-        removeRegistrationsOf(name);
-        continue;
-      }
-      if (r.value && typeof r.value.stop === 'function') plugin.teardown = r.value.stop;
-      if (r.value && typeof r.value === 'function') plugin.teardown = r.value;
-
-      loaded.set(name, plugin);
-      inventory.push({
-        name,
-        ok: true,
-        version: plugin.version,
-        description: plugin.description,
-        source: path.relative(root, cand.entryFile)
-      });
-    }
+    for (const cand of candidates) await installCandidate(cand);
 
     loadedOnce = true;
     const okCount = inventory.filter((i) => i.ok).length;
@@ -439,6 +465,99 @@ export function createPluginHost({ root, stateDir, config, logger }) {
       else if (item.error) log(`  ✗ ${item.name}：${item.error}`);
     }
     return inventory;
+  }
+
+  // ── 控制台管理：单个插件开/关/改配置（热生效，不必重启桥接） ──────────────
+
+  /** 校验并归一化控制台传来的补丁；非法值直接抛错（HTTP 层转成 400，绝不半信半疑地应用）。 */
+  function normalizeEntryPatch(patch) {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new Error('补丁必须是对象');
+    const out = {};
+    if (Object.hasOwn(patch, 'enabled')) {
+      if (typeof patch.enabled !== 'boolean') throw new Error('enabled 必须是布尔值');
+      out.enabled = patch.enabled;
+    }
+    if (Object.hasOwn(patch, 'timeoutMs')) {
+      if (patch.timeoutMs === null || patch.timeoutMs === '') out.timeoutMs = null;
+      else {
+        const n = Number(patch.timeoutMs);
+        if (!Number.isFinite(n) || n < MIN_TIMEOUT_MS || n > MAX_TIMEOUT_MS) {
+          throw new Error(`timeoutMs 必须在 ${MIN_TIMEOUT_MS}~${MAX_TIMEOUT_MS} 之间`);
+        }
+        out.timeoutMs = Math.floor(n);
+      }
+    }
+    if (Object.hasOwn(patch, 'options')) {
+      const value = patch.options;
+      if (value === null) out.options = null;
+      else if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('options 必须是 JSON 对象');
+      else {
+        const json = JSON.stringify(value);
+        if (json.length > MAX_OPTIONS_BYTES) throw new Error(`options 太大（上限 ${MAX_OPTIONS_BYTES} 字节）`);
+        // 深拷贝：别让调用方之后改动对象，悄悄改掉运行中插件的配置。
+        out.options = JSON.parse(json);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * 「生效配置」= 默认值 + 已配置项，对象递归合并（数组整体替换）。
+   * 只用于**展示**：插件运行时拿到的仍然是它自己那份 `api.config`（已配置项），
+   * 由插件内部的 `{...默认, ...api.config}` 合并 —— 两处语义必须一致，所以这里也做递归，
+   * 免得嵌套字段（如 `tts.timeoutMs`）在表单里被"默认值缺失 → 保存时写没"。
+   */
+  function mergeOptionDefaults(defaults, configured) {
+    const out = { ...defaults };
+    for (const [key, value] of Object.entries(configured ?? {})) {
+      const base = out[key];
+      const bothPlain = value && typeof value === 'object' && !Array.isArray(value)
+        && base && typeof base === 'object' && !Array.isArray(base);
+      out[key] = bothPlain ? mergeOptionDefaults(base, value) : value;
+    }
+    return out;
+  }
+
+  async function applyEntryOnce(name, rawPatch) {
+    const patch = normalizeEntryPatch(rawPatch);
+    const cand = discover().find((c) => c.name === name);
+    if (!cand) throw new Error(`插件不存在：${name}`);
+
+    // 顺序很重要：先把正在跑的那份彻底卸掉（teardown + 摘钩子），否则新实例会和旧实例
+    // 同时挂着同一个入站过滤器，消息被处理两遍。
+    const running = loaded.get(name);
+    if (running) {
+      try { await running.teardown?.(); } catch (error) { log(`⚠️ 插件 ${name} 卸载报错：${error?.message ?? error}`); }
+      removeRegistrationsOf(name);
+      loaded.delete(name);
+    }
+    dropInventoryOf(name);
+
+    const prev = entriesCfg[name] && typeof entriesCfg[name] === 'object' ? entriesCfg[name] : {};
+    const next = { ...prev };
+    for (const [key, value] of Object.entries(patch)) {
+      if (value === null) delete next[key];
+      else next[key] = value;
+    }
+    // entriesCfg 就是 config.plugins.entries 的引用：改完这里，运行中的 cfg 也就同步了。
+    if (Object.keys(next).length) entriesCfg[name] = next;
+    else delete entriesCfg[name];
+
+    const item = await installCandidate(cand);
+    const state = item.ok ? '运行中' : (next.enabled === false ? '已停用' : '装载失败');
+    log(`控制台：插件 ${name} 已重新装载（${state}）`);
+    return { applied: Object.keys(patch), entry: entriesCfg[name] ?? {}, item };
+  }
+
+  let applyQueue = Promise.resolve();
+  /**
+   * 应用单个插件的配置补丁并热重载它。补丁字段：enabled / timeoutMs / options。
+   * 串行化执行：控制台连点两下开关时，两次装载不会交叉。
+   */
+  function applyEntry(name, patch) {
+    const run = applyQueue.then(() => applyEntryOnce(String(name), patch ?? {}));
+    applyQueue = run.then(() => undefined, () => undefined);   // 一个失败不能毒化后面的请求
+    return run;
   }
 
   /** 撤掉某个插件注册的所有钩子（初始化失败或卸载时用） */
@@ -553,6 +672,10 @@ export function createPluginHost({ root, stateDir, config, logger }) {
     load,
     unload,
     reload,
+    /** 控制台：改单个插件的配置（enabled / timeoutMs / options）并热重载它 */
+    applyEntry,
+    /** 校验补丁（不落地）。bridge 先校验、再写盘、最后 applyEntry，免得把非法值写进 config.json。 */
+    validateEntryPatch: (patch) => normalizeEntryPatch(patch),
     emit,
     gateIncoming,
     gateOutgoing,
@@ -574,19 +697,42 @@ export function createPluginHost({ root, stateDir, config, logger }) {
      */
     describe() {
       const unique = [...new Set([...commands.values()])];
-      const pluginOf = (p) => ({
-        ...p,
-        commands: unique.filter((e) => e.plugin === p.name).flatMap((e) => e.def.names ?? [e.def.name]),
-        filters: {
-          incoming: incomingFilters.filter((f) => f.plugin === p.name).length,
-          outgoing: outgoingFilters.filter((f) => f.plugin === p.name).length
-        },
-        events: [...listeners].filter(([, arr]) => arr.some((a) => a.plugin === p.name)).map(([evt]) => evt)
-      });
+      const pluginOf = (p) => {
+        const entry = entriesCfg[p.name] && typeof entriesCfg[p.name] === 'object' ? entriesCfg[p.name] : {};
+        const runtime = loaded.get(p.name);
+        // meta.options 是插件自己声明的默认值声明（键 → 默认值），控制台据此生成表单。
+        // 深拷贝一份：前端拿到的是快照，改不动宿主持有的那个对象。
+        const defaults = runtime?.meta?.options && typeof runtime.meta.options === 'object'
+          ? JSON.parse(JSON.stringify(runtime.meta.options))
+          : null;
+        const configured = entry.options && typeof entry.options === 'object' ? entry.options : {};
+        return {
+          ...p,
+          // 注意区分「配置里开着」与「真的跑起来了」：ok=false + enabled=false 才是人主动停用。
+          enabled: entry.enabled !== false,
+          timeoutMs: Number.isFinite(entry.timeoutMs) && entry.timeoutMs > 0
+            ? Math.floor(entry.timeoutMs)
+            : DEFAULT_TIMEOUT_MS,
+          defaults,
+          configured,
+          // 面板上显示的是「生效配置」：默认值 + 已配置项。递归合并（数组整体替换），
+          // 否则嵌套的 tts: {provider} 会把 tts.timeoutMs 这类默认值挤掉 ——
+          // 控制台的 JSON 输入框就会显示一份缺字段的配置，保存后等于把默认值写没了。
+          options: mergeOptionDefaults(defaults ?? {}, configured),
+          commands: unique.filter((e) => e.plugin === p.name).flatMap((e) => e.def.names ?? [e.def.name]),
+          filters: {
+            incoming: incomingFilters.filter((f) => f.plugin === p.name).length,
+            outgoing: outgoingFilters.filter((f) => f.plugin === p.name).length
+          },
+          events: [...listeners].filter(([, arr]) => arr.some((a) => a.plugin === p.name)).map(([evt]) => evt)
+        };
+      };
       return {
         enabled: cfgPlugins.enabled !== false,
         loaded: loadedOnce,
         dir: path.relative(root, pluginsDir) || '.',
+        defaultTimeoutMs: DEFAULT_TIMEOUT_MS,
+        limits: { minTimeoutMs: MIN_TIMEOUT_MS, maxTimeoutMs: MAX_TIMEOUT_MS, maxOptionsBytes: MAX_OPTIONS_BYTES },
         counts: {
           total: inventory.length,
           loaded: inventory.filter((i) => i.ok).length,

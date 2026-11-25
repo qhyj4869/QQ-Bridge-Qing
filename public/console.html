@@ -2420,12 +2420,13 @@ button:active:not(:disabled) {
       </details>
     </section>
 <section id="section-plugins" data-page="plugins" class="card span-all">
-      <h2 data-note="以当前进程为准">桥接插件</h2>
-      <div class="meta">插件是桥接进程侧的扩展（目录 <code>plugins-bridge/</code>）：可以改写或拦截消息、注册斜杠命令、监听桥接事件。改完插件文件需要重启桥接才会生效，这里显示的是正在运行的进程里的真实状态。</div>
+      <h2 data-note="改动立即生效">桥接插件</h2>
+      <div class="meta">插件是桥接进程侧的扩展（目录 <code>plugins-bridge/</code>）：可以改写或拦截消息、注册斜杠命令、监听桥接事件。这里的开关和配置会写进 <code>config.json</code> 的 <code>plugins.entries</code>，并让该插件<b>当场重新装载</b>（不用重启桥接）；但改了插件源码本身仍需重启才会用上新代码。</div>
       <div class="row" style="margin-top:10px">
         <button id="pluginsRefreshBtn">重新读取</button>
         <span class="meta" id="pluginsSummary">正在读取…</span>
       </div>
+      <div id="pluginsConfigPanel" style="display:none;margin-top:12px;padding:12px;border-radius:10px;border:1px solid rgba(140,140,140,.35)"></div>
       <div id="pluginsTable" class="tool-log-table"><span class="meta">加载中…</span></div>
       <h2 style="margin-top:18px">斜杠命令</h2>
       <div class="meta">命令在入站闸门最前面匹配，命中后<b>不会</b>进入 AI 链路（不消耗 token）。标记「仅主人」的命令被其他群友触发时会被静默忽略。</div>
@@ -5073,7 +5074,174 @@ document.getElementById('usageClear').addEventListener('click', async () => {
   refreshUsageRecent();
 });
 
-// ── 插件页：读桥接进程里的真实插件清单（只读，没有副作用） ──
+// ── 插件页：读 / 开关 / 配置（改动写 config.json，并让该插件立刻重新装载） ──
+let pluginsSnapshot = null;   // 最近一次 GET /api/plugins 的快照
+let pluginsEditing = null;    // 正在配置的插件名（刷新后自动保留面板）
+
+// 表单控件类型：默认值决定控件（布尔→勾选框，数字→数字框，字符串→文本框，其余→JSON 文本框）
+function pluginKindOf(value) {
+  if (Array.isArray(value) || value === null || value === undefined) return 'json';
+  if (typeof value === 'boolean') return 'bool';
+  if (typeof value === 'number') return 'number';
+  if (typeof value === 'string') return 'text';
+  return 'json';
+}
+
+function pluginFieldRow(key, value) {
+  const kind = pluginKindOf(value);
+  const keyAttr = esc(key);
+  const id = `pluginOpt_${String(key).replace(/[^\w.-]/g, '_')}`;
+  // 两列栅格：左边固定宽度放字段名，右边控件从同一条竖线上开始，读起来比 flex 一头一尾整齐。
+  const row = (align, control) => `<div style="display:grid;grid-template-columns:190px minmax(0,1fr);gap:8px 16px;align-items:${align};margin:8px 0">`
+    + `<label for="${id}" style="word-break:break-all">${esc(key)}</label>${control}</div>`;
+  if (kind === 'bool') {
+    return row('center', `<input type="checkbox" id="${id}" data-kind="bool" data-key="${keyAttr}"${value ? ' checked' : ''} style="width:auto;justify-self:start">`);
+  }
+  if (kind === 'number') {
+    return row('center', `<input type="number" step="any" id="${id}" data-kind="number" data-key="${keyAttr}" value="${esc(String(value))}" style="width:140px;justify-self:start">`);
+  }
+  if (kind === 'text') {
+    return row('center', `<input type="text" id="${id}" data-kind="text" data-key="${keyAttr}" value="${esc(String(value))}">`);
+  }
+  const pretty = value === undefined ? 'null' : JSON.stringify(value, null, 2);
+  return row('start', `<textarea id="${id}" data-kind="json" data-key="${keyAttr}" rows="4" style="font-family:ui-monospace,Consolas,monospace;width:100%">${esc(pretty)}</textarea>`);
+}
+
+// 与后端（plugin-host 的 mergeOptionDefaults）保持同一套语义：对象递归合并、数组整体替换。
+function mergePluginOptions(defaults, configured) {
+  const out = { ...defaults };
+  Object.keys(configured || {}).forEach((key) => {
+    const value = configured[key];
+    const base = out[key];
+    const bothPlain = value && typeof value === 'object' && !Array.isArray(value)
+      && base && typeof base === 'object' && !Array.isArray(base);
+    out[key] = bothPlain ? mergePluginOptions(base, value) : value;
+  });
+  return out;
+}
+
+function pluginStatusPill(p) {
+  if (p.ok) return '<span class="pill g">运行中</span>';
+  if (p.enabled === false) return '<span class="pill">已停用</span>';
+  return '<span class="pill r">装载失败</span>';
+}
+
+// 统一的写操作：POST /api/plugins → 刷新 → toast。失败返回 { ok:false, error }。
+async function updatePlugin(payload, okText) {
+  let r;
+  try {
+    r = await api('/api/plugins', 'POST', payload);
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) };
+  }
+  if (!r || r.ok !== true) return { ok: false, error: r?.error || '保存失败' };
+  await refreshPlugins();
+  if (okText) showConsoleToast(okText);
+  return { ok: true, plugin: r.plugin || null };
+}
+
+function renderPluginConfig(name) {
+  const panel = document.getElementById('pluginsConfigPanel');
+  if (!panel) return;
+  const p = (pluginsSnapshot?.plugins || []).find((item) => item.name === name) || null;
+  if (!p) {
+    panel.style.display = 'none';
+    panel.innerHTML = '';
+    pluginsEditing = null;
+    return;
+  }
+  pluginsEditing = p.name;
+  // 显示用默认值打底、再用已保存的配置覆盖：与插件运行时的合并顺序一致（DEFAULTS ← options）。
+  // 嵌套对象也要递归合并：否则 tts 这类子对象会被整体替换掉，表单里少掉的字段保存后
+  // 就等于把默认值写没了。
+  const effective = mergePluginOptions(p.defaults || {}, p.options || {});
+  const keys = Object.keys(effective);
+  const fields = keys.length
+    ? keys.map((key) => pluginFieldRow(key, effective[key])).join('')
+    : '<div class="meta">这个插件没有声明可配置项（meta.options），只能调超时。</div>';
+  const limits = pluginsSnapshot?.limits || {};
+  panel.innerHTML = `
+    <div class="row" style="justify-content:space-between;align-items:center">
+      <b>配置 ${esc(p.name)}</b>
+      <span class="meta">${pluginStatusPill(p)}${p.error ? ' · ' + esc(p.error) : ''}</span>
+    </div>
+    <div class="meta" style="margin-top:6px">字段来自插件声明的默认值（<code>meta.options</code>）。保存后会写入 <code>config.json</code> 的 <code>plugins.entries.${esc(p.name)}</code>，并让该插件立刻重新装载；插件自己的 store（如语音插件的计数）不会因此清空。</div>
+    <div class="row" style="margin-top:8px">
+      <label style="flex:1">钩子超时（毫秒，超过就跳过这个插件这次调用）</label>
+      <input type="number" id="pluginTimeoutMs" min="${esc(String(limits.minTimeoutMs ?? 100))}" max="${esc(String(limits.maxTimeoutMs ?? 600000))}" step="100" value="${esc(String(p.timeoutMs ?? ''))}" style="width:120px">
+    </div>
+    ${fields}
+    <div class="row" style="margin-top:10px">
+      <button id="pluginConfigSave" class="primary small">保存并重新装载</button>
+      <button id="pluginConfigReload" class="small">仅重新装载</button>
+      <button id="pluginConfigCancel" class="small">关闭</button>
+      <span class="meta" id="pluginConfigMsg"></span>
+    </div>`;
+  panel.style.display = '';
+  document.getElementById('pluginConfigSave')?.addEventListener('click', () => savePluginConfig(p.name));
+  document.getElementById('pluginConfigReload')?.addEventListener('click', () => reloadPlugin(p.name));
+  document.getElementById('pluginConfigCancel')?.addEventListener('click', () => {
+    pluginsEditing = null;
+    renderPluginConfig(null);
+  });
+}
+
+function readPluginFields() {
+  const panel = document.getElementById('pluginsConfigPanel');
+  const options = {};
+  panel.querySelectorAll('[data-key]').forEach((el) => {
+    const key = el.dataset.key;
+    const kind = el.dataset.kind;
+    if (kind === 'bool') { options[key] = el.checked; return; }
+    if (kind === 'number') {
+      const n = Number(el.value);
+      if (!Number.isFinite(n)) throw new Error(`${key} 必须是数字`);
+      options[key] = n;
+      return;
+    }
+    if (kind === 'json') {
+      const raw = el.value.trim();
+      if (!raw) { options[key] = null; return; }
+      try { options[key] = JSON.parse(raw); } catch { throw new Error(`${key} 不是合法 JSON`); }
+      return;
+    }
+    options[key] = el.value;
+  });
+  return options;
+}
+
+async function savePluginConfig(name) {
+  const msg = document.getElementById('pluginConfigMsg');
+  const say = (text, bad) => { if (msg) { msg.textContent = text; msg.className = bad ? 'meta err' : 'meta'; } };
+  const p = (pluginsSnapshot?.plugins || []).find((item) => item.name === name);
+  if (!p) return;
+  let options;
+  try { options = readPluginFields(); }
+  catch (error) { say(String(error?.message || error), true); return; }
+  const timeoutEl = document.getElementById('pluginTimeoutMs');
+  const timeoutRaw = timeoutEl ? String(timeoutEl.value).trim() : '';
+  const timeoutMs = timeoutRaw ? Number(timeoutRaw) : null;
+  if (timeoutMs !== null && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) { say('超时必须是正整数毫秒', true); return; }
+  say('保存中…', false);
+  const r = await updatePlugin({ name, enabled: p.enabled !== false, timeoutMs, options }, `${name} 已保存并重新装载`);
+  // refreshPlugins() 会把面板整块重绘，原来的提示节点已经不在 DOM 里了 —— 必须重新取。
+  const after = document.getElementById('pluginConfigMsg');
+  if (!r.ok) { if (after) { after.textContent = `保存失败：${r.error}`; after.className = 'meta err'; } return; }
+  const failed = r.plugin && r.plugin.ok === false && r.plugin.enabled !== false;
+  if (after) {
+    after.textContent = failed ? `已保存，但插件装载失败：${r.plugin.error || '未知原因'}` : '已保存并重新装载';
+    after.className = failed ? 'meta err' : 'meta';
+  }
+}
+
+async function reloadPlugin(name) {
+  const r = await updatePlugin({ name, action: 'reload' }, `${name} 已重新装载`);
+  // 同上：refreshPlugins() 之后要重新取节点。
+  const msg = document.getElementById('pluginConfigMsg');
+  if (msg) { msg.textContent = r.ok ? '已重新装载' : `重新装载失败：${r.error}`; msg.className = r.ok ? 'meta' : 'meta err'; }
+}
+
+// ── 插件页：读桥接进程里的真实插件清单 ──
 async function refreshPlugins() {
   const table = document.getElementById('pluginsTable');
   if (!table) return;
@@ -5092,17 +5260,17 @@ async function refreshPlugins() {
     const box = document.getElementById('pluginsCommands');
     if (box) box.innerHTML = '<span class="meta">—</span>';
     if (summary) summary.textContent = why;
+    pluginsSnapshot = null;
+    renderPluginConfig(null);
     return;
   }
+  pluginsSnapshot = r;
   const c = r.counts || {};
-  if (summary) summary.textContent = `${r.enabled ? '已启用' : '已禁用'} · 目录 ${r.dir || 'plugins-bridge'} · 加载 ${c.loaded ?? 0}/${c.total ?? 0}${c.failed ? `（${c.failed} 个失败）` : ''}`;
+  if (summary) summary.textContent = `${r.enabled ? '已启用' : '已禁用'} · 目录 ${r.dir || 'plugins-bridge'} · 加载 ${c.loaded ?? 0}/${c.total ?? 0}${c.failed ? `（${c.failed} 个未运行）` : ''}`;
   if (!(r.plugins || []).length) {
-    table.innerHTML = '<span class="meta">插件目录里没有可加载的插件（放一个目录或 &lt;name&gt;.mjs 进去，然后重启桥接）</span>';
+    table.innerHTML = '<span class="meta">插件目录里没有可加载的插件（放一个目录或 &lt;name&gt;.mjs 进去，然后点「重新读取」）</span>';
   } else {
     const rows = r.plugins.map((p) => {
-      const state = p.ok
-        ? '<span class="pill g">运行中</span>'
-        : (p.enabled === false ? '<span class="pill">已禁用</span>' : '<span class="pill r">加载失败</span>');
       const hooks = [
         p.filters?.incoming ? `入站闸门 ×${p.filters.incoming}` : '',
         p.filters?.outgoing ? `出站闸门 ×${p.filters.outgoing}` : '',
@@ -5110,10 +5278,16 @@ async function refreshPlugins() {
       ].filter(Boolean).join(' · ') || '—';
       const cmds = (p.commands || []).map((n) => '/' + n).join(' ') || '—';
       const note = [p.description, p.error ? `错误：${p.error}` : ''].filter(Boolean).map(esc).join('<br>') || '—';
-      return `<tr><td><b>${esc(p.name)}</b></td><td>${esc(p.version || '—')}</td><td>${state}</td><td>${note}</td><td>${esc(cmds)}</td><td>${esc(hooks)}</td><td class="meta">${esc(p.source || '—')}</td></tr>`;
+      const opNames = Object.keys({ ...(p.defaults || {}), ...(p.options || {}) });
+      const cfgHint = opNames.length ? `配置 ${opNames.length} 项` : '无可配置项';
+      const ops = `<button class="small" data-plugin-toggle="${esc(p.name)}">${p.enabled === false ? '启用' : '停用'}</button> `
+        + `<button class="small" data-plugin-config="${esc(p.name)}" title="${esc(cfgHint)}">配置</button>`;
+      return `<tr><td><b>${esc(p.name)}</b></td><td>${esc(p.version || '—')}</td><td>${pluginStatusPill(p)}</td><td>${note}</td><td>${esc(cmds)}</td><td>${esc(hooks)}</td><td class="meta">${esc(p.source || '—')}</td><td>${ops}</td></tr>`;
     }).join('');
-    table.innerHTML = `<table><thead><tr><th>插件</th><th>版本</th><th>状态</th><th>说明</th><th>命令</th><th>钩子</th><th>来源</th></tr></thead><tbody>${rows}</tbody></table>`;
+    table.innerHTML = `<table><thead><tr><th>插件</th><th>版本</th><th>状态</th><th>说明</th><th>命令</th><th>钩子</th><th>来源</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table>`;
   }
+  // 面板跟着刷新（插件可能刚好被停用/配置变了）
+  if (pluginsEditing) renderPluginConfig(pluginsEditing);
   const cmdBox = document.getElementById('pluginsCommands');
   if (!cmdBox) return;
   if (!(r.commands || []).length) {
@@ -5132,6 +5306,28 @@ async function refreshPlugins() {
 document.getElementById('pluginsRefreshBtn')?.addEventListener('click', () => {
   refreshPlugins();
   showConsoleToast('插件状态已刷新');
+});
+document.getElementById('pluginsTable')?.addEventListener('click', async (event) => {
+  const target = event.target instanceof Element ? event.target : null;
+  if (!target) return;
+  const toggle = target.closest('[data-plugin-toggle]');
+  if (toggle) {
+    const name = toggle.dataset.pluginToggle;
+    const p = (pluginsSnapshot?.plugins || []).find((item) => item.name === name);
+    if (!p) return;
+    const next = p.enabled === false;   // 现在停着 → 这次是启用
+    // 面板正开着就一起关掉：重新装载后表单里的字段会整体重绘，留着只会让人以为改动还在。
+    if (pluginsEditing === name) { pluginsEditing = null; renderPluginConfig(null); }
+    toggle.disabled = true;
+    const r = await updatePlugin({ name, enabled: next }, next ? `已启用 ${name}` : `已停用 ${name}`);
+    if (!r.ok) {
+      toggle.disabled = false;
+      showConsoleToast(`操作失败：${r.error}`);
+    }
+    return;
+  }
+  const config = target.closest('[data-plugin-config]');
+  if (config) renderPluginConfig(config.dataset.pluginConfig);
 });
 
 setConsolePage(location.hash.slice(1), { updateHash:false });

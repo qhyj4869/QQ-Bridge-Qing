@@ -45,6 +45,23 @@ export default function setup(api) {
 
 `plugin.json` 不是必须的；没有它时插件名取目录名，版本取 `meta.version`。
 
+### 声明可配置项（`meta.options`）
+
+在 `meta` 里写 `options`，控制台的「管理 › 插件 → 配置」就会自动生出一张表单 —— 键是字段名，值是默认值：
+
+```js
+export const meta = {
+  name: 'hello',
+  version: '1.0.0',
+  description: '打个招呼',
+  options: { greeting: '你好', times: 3, verbose: false }
+};
+```
+
+控件按默认值的类型推断（布尔 → 勾选框，数字 → 数字框，字符串 → 文本框，数组/对象 → JSON 文本框）。保存后写进 `config.json` 的 `plugins.entries.hello.options`，并以 `api.config` 交给插件 —— **插件自己负责和默认值合并**（`{...meta.options, ...api.config}`），这样面板上只填一半也能跑。
+
+不写 `meta.options` 也能用，只是控制台不会给这个插件显示配置表单。
+
 ## 三、`api` 参考
 
 | 成员 | 说明 |
@@ -169,12 +186,17 @@ api.command({
 ```bash
 # 只跑插件系统的离线回归（不连 DSH / SnowLuma / QQ）
 node scripts/test-plugins.mjs
+node scripts/test-plugin-admin.mjs   # 控制台管理接口：开关 / 配置 / 热重载 / 非法值不落盘
 
 # 看插件加载情况：启动日志里会列出 ✓ / ✗ 清单
 tail -f state/bridge.log | grep '\[plugin\]'
 ```
 
-宿主也提供了 `plugins.reload()`（带 mtime 查询串重新导入，绕过 ESM 缓存），方便开发时热重载；控制台「管理 › 插件」页展示当前进程里的插件清单与命令（数据来自只读接口 `GET /api/plugins`），改完插件后重启桥接即可生效。## 七、随仓库附带的插件
+宿主还提供 `plugins.reload()`（带 mtime 查询串重新导入，绕过 ESM 缓存），方便开发时热重载。
+
+控制台「管理 › 插件」页显示当前进程里的插件清单、钩子与命令，并可以**当场开关单个插件、改超时与 `options`、单独重载某一个插件** —— 数据与操作走 `GET` / `POST /api/plugins`，保存时先校验再写 `config.json`，然后只把这一个插件卸载重装，不必重启桥接。只有**改了插件源码**才需要重启（ESM 模块缓存不随文件变化失效，控制台的「重载」也是重新 `import` 同一份模块）。
+
+## 七、随仓库附带的插件
 
 | 插件 | 默认 | 做什么 |
 | --- | --- | --- |

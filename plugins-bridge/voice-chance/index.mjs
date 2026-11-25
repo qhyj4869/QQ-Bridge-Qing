@@ -19,12 +19,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const meta = {
-  name: 'voice-chance',
-  version: '1.0.0',
-  description: '按概率把 AI 的文字回复换成语音：语音库有音频就随机挑，没有就 TTS 合成'
-};
-
 /** 与 src/voice-core.js 的 AUDIO_EXTS 保持一致（插件自包含，不 import 宿主内部模块）。 */
 const AUDIO_EXTS = new Set(['.mp3', '.wav', '.flac', '.m4a', '.ogg', '.opus', '.aac', '.amr', '.silk']);
 const UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
@@ -47,6 +41,15 @@ const DEFAULTS = {
     speed: 5,               // 百度 spd：1~15
     timeoutMs: 15000
   }
+};
+
+// 默认值声明同时是控制台表单的字段来源（键 → 默认值）。插件运行时仍以
+// config.plugins.entries["voice-chance"].options 为准，按下面的 DEFAULTS 深合并。
+export const meta = {
+  name: 'voice-chance',
+  version: '1.0.0',
+  description: '按概率把 AI 的文字回复换成语音：语音库有音频就随机挑，没有就 TTS 合成',
+  options: DEFAULTS
 };
 
 export default function setup(api) {
