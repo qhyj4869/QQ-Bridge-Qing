@@ -25,6 +25,8 @@ const tests = [
   'test-md-to-plain.mjs', 'test-slang-learn.mjs', 'test-mux-reconnect.mjs',
   // 插件宿主：发现/加载/跳过坏插件、入站与出站闸门、斜杠命令权限、插件私有存储。
   'test-plugins.mjs',
+  // 语音插件：命中概率/冷却、语音库与 TTS 两条来源、发送失败退回文字、管理命令。
+  'test-voice-chance.mjs',
   // restart.bat 只能停止经锁/PID 验证的本实例，不能按全机进程名误杀其他项目。
   'test-restart-instance.mjs',
   'test-token-economy.mjs', 'test-qq-model-view.mjs', 'test-qq-preset-contract.mjs',

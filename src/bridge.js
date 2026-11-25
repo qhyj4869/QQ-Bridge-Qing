@@ -1506,6 +1506,9 @@ async function main() {
   await plugins.load();
   // 插件发消息统一走主链路的 sendToQQ：分段、限速、敏感词、出站过滤器全部自动生效。
   plugins.setSender((key, msg, opts) => sendToQQ(key, msg, opts));
+  // 插件发语音走同一条语音通道（会话闸门/按会话限速/文件名审计/音频检查照旧），
+  // 但不受 socialV2.voice.enabled 约束 —— 那个开关是「AI 能不能自己发语音」。
+  plugins.setVoiceSender((key, file, opts) => sendVoiceForPlugin(key, file, opts));
 
   // ── 群聊黑话/网络用语学习（slang） ──────────────────────────────────────
   let slangEntries = [];
@@ -2038,6 +2041,31 @@ async function main() {
     const wantVerify = verify === true || (verify !== false && vc.autoReadback);
     const verification = wantVerify ? await verifyVoiceMessageSent(sent.messageId) : null;
     return { ...sent, key, file: resolved.path, via: resolved.via, verification, readback: readbackText };
+  }
+
+  /**
+   * 插件通道的语音发送：与 sendVoiceForV2 共用同一套安全边界，但**不受
+   * socialV2.voice.enabled 约束**。
+   *
+   * 为什么不直接复用 sendVoiceForV2：那个开关的语义是「AI 能不能自己发语音」，由 AI 侧
+   * 决定；插件是操作者装进来的行为，装了就等于授权，再被同一个开关拦住只会让人困惑
+   * （装好了却不生效）。但会话闸门 captureSendGuard、按会话频率限制、文件名审计、
+   * 音频检查都照旧生效 —— 插件不该成为绕过这些的后门。
+   *
+   * 允许任意绝对路径（插件的语音库/TTS 临时文件都在语音库之外），路径由插件自己负责。
+   */
+  async function sendVoiceForPlugin(key, file, { audio = null } = {}) {
+    const [kind, id] = String(key).split(':');
+    if ((kind !== 'group' && kind !== 'private') || !id) throw new Error(`无效的会话 key：${key}`);
+    const abs = path.resolve(String(file));
+    if (!fs.existsSync(abs)) throw new Error(`音频文件不存在：${abs}`);
+    const vc = voiceCfg();
+    voiceBudgetCheck(key, vc);
+    const sent = await sendVoiceV2(key, abs, { guard: true, audit: true, audio });
+    voiceBudgetCommit(key);
+    log(`[voice] ${key} 插件发送语音 ${path.basename(abs)} (${sent.detail}, messageId=${sent.messageId ?? '?'})`);
+    appendActivity(`${key} [voice] 插件发送语音 ${path.basename(abs)} (${sent.detail})`);
+    return { ok: true, messageId: sent.messageId ?? null, detail: sent.detail ?? '', bytes: sent.bytes ?? null };
   }
 
   // 发送一个收藏表情（按 emoji_id/url/md5 解析，发图片段）。

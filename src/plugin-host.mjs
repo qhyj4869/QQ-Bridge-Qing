@@ -97,6 +97,7 @@ export function createPluginHost({ root, stateDir, config, logger }) {
   const commands = new Map();    // 命令名 -> { plugin, def }
 
   let sendImpl = null;           // 由 bridge.js 注入：sendToQQ
+  let voiceImpl = null;          // 由 bridge.js 注入：语音发送通道（sendVoiceV2 + 限速/闸门）
   let closed = false;
 
   // ── 事件 ──────────────────────────────────────────────────────────────
@@ -226,6 +227,23 @@ export function createPluginHost({ root, stateDir, config, logger }) {
       async send(key, text, opts = {}) {
         if (!sendImpl) throw new Error('发送通道尚未注入（桥接还没启动完）');
         return sendImpl(key, String(text ?? ''), opts);
+      },
+
+      /**
+       * 发一条语音（record 段）。file 是本地音频的绝对路径。
+       *
+       * 走桥接的语音通道，所以这些照样生效：会话闸门（captureSendGuard）、按会话的
+       * 频率限制（socialV2.voice.maxPerMinute/maxPerHour）、文件名审计、音频检查
+       * （时长/体积/编码，见 socialV2.voice.maxSeconds/maxBytes）。
+       * 注意它**不检查** socialV2.voice.enabled —— 那是「AI 能不能自己发语音」的开关，
+       * 插件属于操作者安装的行为，装了就代表允许。想彻底关掉就把插件停用。
+       *
+       * opts.audio = { volume, normalize, loudness }：交给 ffmpeg 调音量（默认原样）。
+       * 返回 { ok, messageId, detail }；失败抛出 Error（调用方自行决定要不要退回文字）。
+       */
+      async sendVoice(key, file, opts = {}) {
+        if (!voiceImpl) throw new Error('语音通道尚未注入（桥接还没启动完）');
+        return voiceImpl(String(key), String(file), opts ?? {});
       },
 
       /** 插件私有持久化存储（state/plugins/<name>.json），同步读写。 */
@@ -541,6 +559,8 @@ export function createPluginHost({ root, stateDir, config, logger }) {
     matchCommand,
     /** 注入发送通道（bridge.js 传 sendToQQ） */
     setSender(fn) { sendImpl = fn; },
+    /** 注入语音通道（bridge.js 传「限速 + 闸门 + sendVoiceV2」的包装） */
+    setVoiceSender(fn) { voiceImpl = fn; },
     hasIncomingFilters: () => incomingFilters.length > 0,
     hasOutgoingFilters: () => outgoingFilters.length > 0,
     hasCommands: () => commands.size > 0,

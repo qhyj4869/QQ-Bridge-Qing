@@ -15,6 +15,7 @@
     "test:tokens": "node scripts/test-token-usage.mjs",
     "test:hardening": "node scripts/test-hardening.mjs",
     "test:plugins": "node scripts/test-plugins.mjs",
+    "test:voice-chance": "node scripts/test-voice-chance.mjs",
     "test:reply-wait": "node scripts/test-reply-wait.mjs",
     "self-test": "node src/self-test.js",
     "test-md": "node scripts/test-md-to-plain.mjs",

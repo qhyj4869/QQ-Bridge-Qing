@@ -70,6 +70,22 @@
         "options": {
           "verbose": false
         }
+      },
+      "voice-chance": {
+        "enabled": false,
+        "timeoutMs": 20000,
+        "options": {
+          "probability": 0.12,
+          "minGapMs": 600000,
+          "maxPerHour": 6,
+          "source": "auto",
+          "dir": "audio",
+          "maxChars": 80,
+          "tts": {
+            "provider": "baidu",
+            "speed": 5
+          }
+        }
       }
     }
   },

@@ -57,6 +57,7 @@ export default function setup(api) {
 | `api.filterOutgoing(fn)` | 出站过滤器，返回取消函数 |
 | `api.command(def)` | 注册斜杠命令，返回取消函数 |
 | `api.send(key, text, opts?)` | 发一条 QQ 消息（走主链路 `sendToQQ`） |
+| `api.sendVoice(key, file, opts?)` | 发一条语音（走桥接语音通道，见下） |
 | `api.store` | 插件私有持久化：`get/set/delete/all/clear`，落在 `state/plugins/<name>.json` |
 | `api.bridge` | 只读信息：`ownerQQ`、`consolePort`、`pluginsDir` |
 
@@ -99,6 +100,21 @@ export default function setup(api) {
 ### 出站过滤器
 
 `ctx` = `{ key, kind, id, ai, text }`，返回 `{ text }` 改写或 `{ drop: true }` 丢弃，`null` 不干预。
+
+### 语音通道（`api.sendVoice`）
+
+```js
+await api.sendVoice('group:123', '/绝对路径/voice.mp3', { audio: { volume: 1.2 } });
+// → { ok: true, messageId: '...', detail: 'mp3 1.4s', bytes: 23104 }
+```
+
+- `file` 必须是**本地音频文件的绝对路径**（插件自己负责文件的来路与生命周期）。
+- 走与 AI 语音同一条通道，因此这些照样生效：会话闸门（`captureSendGuard`：白名单/模式/会话仍在）、按会话的频率限制（`socialV2.voice.maxPerMinute`/`maxPerHour`）、文件名审计、音频检查（时长/体积/编码）。
+- **不受** `socialV2.voice.enabled` 约束：那个开关的语义是「AI 能不能自己发语音」，插件是操作者装进来的行为，装了就等于授权。想彻底关掉就停用插件。
+- 失败抛 `Error`（限速、检查不过、OneBot 报错）。**调用方应当捕获并给出退路** —— 见 `voice-chance` 把失败退回成文字。
+- 语音条比文本大、要过一次转码，所以在同一会话的发送链里排在它后面的文本会等它发完，不会插队。
+
+出站过滤器 + 语音通道的组合是「不按套路回话」的通用做法：过滤器里返回 `{ drop: true }` 掐掉文字，再自己发一条语音/表情。
 
 ### 斜杠命令
 
@@ -158,4 +174,48 @@ node scripts/test-plugins.mjs
 tail -f state/bridge.log | grep '\[plugin\]'
 ```
 
-宿主也提供了 `plugins.reload()`（带 mtime 查询串重新导入，绕过 ESM 缓存），方便开发时热重载；控制台「管理 › 插件」页展示当前进程里的插件清单与命令（数据来自只读接口 `GET /api/plugins`），改完插件后重启桥接即可生效。
+宿主也提供了 `plugins.reload()`（带 mtime 查询串重新导入，绕过 ESM 缓存），方便开发时热重载；控制台「管理 › 插件」页展示当前进程里的插件清单与命令（数据来自只读接口 `GET /api/plugins`），改完插件后重启桥接即可生效。## 七、随仓库附带的插件
+
+| 插件 | 默认 | 做什么 |
+| --- | --- | --- |
+| `echo` | 启用 | 最小示例：`/echo`、`/复读`、`/pluginstat`，演示命令 + 私有存储 + `stop()` |
+| `voice-chance` | 启用（示例配置里默认关） | 有概率把 AI 的文字回复换成语音：语音库有音频就随机挑，没有就用 TTS 合成 |
+| `_example` | 停用（`_` 前缀） | 演示出站改写、事件旁路、定时器收尾 |
+
+### `voice-chance`
+
+命中的那一条**只发语音、不发文字**（文字整条丢弃）。来源 `source`：
+
+- `auto`（默认）—— `dir` 里有音频就随机挑一条，没有就现场合成；
+- `library` —— 只用语音库，库里没有就放弃这一条（照常发文字）；
+- `tts` —— 永远现场合成（默认百度翻译发音接口，`tts.provider: "google"` 可换；都不需要 API key）。
+
+```json
+"voice-chance": {
+  "enabled": true,
+  "timeoutMs": 20000,
+  "options": {
+    "probability": 0.12,   // 每条 AI 回复被换成语音的概率
+    "minGapMs": 600000,    // 同一会话两次语音至少隔 10 分钟
+    "maxPerHour": 6,       // 每会话每小时上限（另有 socialV2.voice 的限速）
+    "source": "auto",
+    "dir": "audio",        // 语音库目录，与 socialV2.voice.dir 同一个
+    "maxChars": 80,        // 超过就不朗读（长段落 TTS 又慢又机械）
+    "volume": 1,           // 交给 ffmpeg 的音量，1 = 原样
+    "tts": { "provider": "baidu", "speed": 5 }
+  }
+}
+```
+
+QQ 里（仅管理员）：
+
+| 命令 | 作用 |
+| --- | --- |
+| `/voice`（别名 `/语音`） | 看开关、概率、来源、语音库条数与统计 |
+| `/voice on` / `/voice off` | 开关（落在 `state/plugins/voice-chance.json`，重启仍生效） |
+| `/voice p 0.25` | 改命中概率 |
+| `/voice test 你好呀` | 立刻合成并发一条，用来验证链路（不消耗概率/冷却） |
+
+两条稳妥性设计：合成出来的音频是 `state/plugins/voice-chance/tmp/` 里的临时文件，发完即删、启动时清残留；语音失败一律**退回文字**，不会把这句话弄丢（日志里会有一行 `⚠️ ... 语音失败，改发文字`）。
+
+离线回归：`node scripts/test-voice-chance.mjs`。

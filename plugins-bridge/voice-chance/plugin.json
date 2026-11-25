@@ -1,0 +1,6 @@
+{
+  "name": "voice-chance",
+  "version": "1.0.0",
+  "description": "有概率把 AI 的文字回复换成语音（语音库优先，TTS 兜底）",
+  "main": "index.mjs"
+}

@@ -15,6 +15,7 @@
 | 出站过滤 | 一条文本交给 `sendToQQ` 之后、分段发送之前 | 替换措辞、给链接加说明、屏蔽某类回复 |
 | 事件旁路 | 五个事件 | 审计日志、统计、外部通知、定时任务 |
 | 私有存储 | `state/plugins/<name>.json` | 计数器、订阅名单、缓存 |
+| 语音 / 表情 | `api.sendVoice()`、`api.send()` | 「不按套路回话」：把文字换成语音、发一条表情包 |
 
 它**不能**做的事（刻意的边界）：改主链路状态机、改 DSH 侧行为、绕过分段/限速/敏感词处理。
 插件发消息必须走 `api.send()`，因此自动继承这些保护。
@@ -48,6 +49,20 @@ export default function setup(api) {
 
 完整的 API 参考（事件、过滤器返回值、命令参数、`api.store`、超时与故障隔离）见
 [`plugins-bridge/README.md`](../../plugins-bridge/README.md)。
+
+## 附带的插件
+
+仓库里已经带了两个可以直接用的：`echo`（示例）和 `voice-chance`（语音）。
+
+`voice-chance` 让机器人**有时开口**：AI 的每条文字回复有 `probability` 的概率被拦下来，
+改成发一条语音；命中时文字整条不发。默认来源 `auto` —— `audio/` 里有音频就随机挑一条，
+没有就现场用 TTS 合成（百度翻译发音接口，不需要 API key）。管理命令：`/voice`（状态）、
+`/voice on|off`、`/voice p 0.25`（改概率）、`/voice test 你好呀`（立刻验证链路）。
+
+它走的是桥接的语音通道，所以会话闸门、按会话限速、文件名审计一个都不少；语音发不出去时会
+**退回文字**，不会把这句话弄丢。想关掉就把 `plugins.entries["voice-chance"].enabled` 设为 `false`，
+或直接 `/voice off`（后者只影响该插件，重启仍生效）。细节见
+[`plugins-bridge/README.md` 第七节](../../plugins-bridge/README.md)。
 
 ## 配置
 
@@ -100,11 +115,12 @@ export default function setup(api) {
 ## 回归与排查
 
 ```bash
-node scripts/test-plugins.mjs    # 离线回归（21 组断言，不连任何外部服务）
+node scripts/test-plugins.mjs        # 插件宿主：21 组断言（不连任何外部服务）
+node scripts/test-voice-chance.mjs   # voice-chance：18 组断言（TTS 用桩，不发 QQ）
 grep '\[plugin\]' state/bridge.log
 ```
 
-`npm run test:audit` 已包含该脚本。
+`npm run test:audit` 已包含这两个脚本。
 
 常见问题：
 
