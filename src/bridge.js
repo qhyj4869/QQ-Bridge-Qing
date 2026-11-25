@@ -1264,6 +1264,25 @@ function releaseLock() {
 // ── 工具 ────────────────────────────────────────────────────────────────────
 // 日志同时输出到 stdout 与 state/bridge.log（守护窗口不可见时也能排查）
 
+/**
+ * 控制台页面的「构建号」= public/console.html 的 mtime。
+ *
+ * 为什么要它：控制台是单文件 SPA，页面开着不关的人靠 hash 在页内切换，
+ * 永远不会重新拉 HTML —— 改了界面他们也看不见，反而以为功能没做。
+ * 客户端拿它跟自己第一次看到的比对，变了就提示刷新。
+ * 只 stat 不读文件（每次 /api/status 都会调），并记住上次的 mtime 便于复用 id。
+ */
+let consoleBuildCache = { mtimeMs: 0, id: '' };
+function consoleBuildId() {
+  try {
+    const mtimeMs = fs.statSync(path.join(ROOT, 'public', 'console.html')).mtimeMs;
+    if (consoleBuildCache.mtimeMs !== mtimeMs) {
+      consoleBuildCache = { mtimeMs, id: new Date(mtimeMs).toISOString() };
+    }
+    return consoleBuildCache.id;
+  } catch { return consoleBuildCache.id || null; }
+}
+
 /** 单条日志的最大长度：一条异常巨大的错误对象不能把整个日志文件变成 5MB。 */
 const LOG_LINE_MAX = 1000;
 
@@ -4099,6 +4118,9 @@ async function main() {
             socialV2Paused: socialV2.paused,
             // 上游健康只给操作者看：它包含网关诊断信息（good/hint），
             // 属于管理侧观测，不该进 QQ 会话里那个受限的智能体视图。
+            // 页面自身的构建时刻（console.html 的 mtime）。控制台开着不关的人
+            // 靠它判断「我看到的还是不是服务器上的那一版」，变了就提示刷新。
+            consoleBuild: consoleBuildId(),
             snowluma: snowlumaHealthSnapshot(),
             activity: readActivityTail(100)
           });

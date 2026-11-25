@@ -1759,6 +1759,12 @@ button:active:not(:disabled) {
 </head>
 <body>
   <div class="bg-decor" aria-hidden="true"></div>
+  <!-- 控制台是单文件 SPA：页面开着不关的人永远拉不到新 HTML，所以用 /api/status 的
+       consoleBuild 跟第一次看到的值比对，变了就提示刷新（否则改了界面也看不见）。 -->
+  <div id="consoleStaleTip" role="status" style="display:none;position:fixed;right:20px;bottom:20px;z-index:80;align-items:center;gap:12px;padding:10px 14px;border-radius:10px;border:1px solid rgba(140,140,140,.35);background:var(--panel,#fff);box-shadow:0 12px 32px rgba(0,0,0,.18);font-size:13px">
+    <span>控制台已有新版本</span>
+    <button id="consoleStaleReload" class="small" type="button">刷新</button>
+  </div>
   <a class="skip-link" href="#mainContent">跳到主要内容</a>
   <aside class="sidebar" aria-label="控制台导航">
     <a href="#overview" class="brand"><span class="brand-mark" aria-hidden="true">q<span>↗</span></span><span>QQ Bridge<small>DeepSeek Harness 控制台</small></span></a>
@@ -2737,9 +2743,23 @@ function renderSnowlumaHealth(sl) {
   el.style.display = '';
 }
 
+// 构建号比对：页面第一次拿到的 consoleBuild 记在 sessionStorage 里，之后变了就提示刷新。
+let consoleBuildSeen = sessionStorage.getItem('consoleBuildSeen') || null;
+function noteConsoleBuild(build) {
+  if (!build) return;
+  const value = String(build);
+  if (!consoleBuildSeen) { consoleBuildSeen = value; sessionStorage.setItem('consoleBuildSeen', value); return; }
+  if (consoleBuildSeen !== value) {
+    const tip = document.getElementById('consoleStaleTip');
+    if (tip) tip.style.display = 'flex';
+  }
+}
+document.getElementById('consoleStaleReload')?.addEventListener('click', () => location.reload());
+
 async function refresh() {
   try {
     const s = await api('/api/status');
+    noteConsoleBuild(s.consoleBuild);
     document.querySelectorAll('#modeRow button').forEach(b => (b.classList.toggle('active', b.dataset.mode === s.mode), b.setAttribute('aria-pressed', String(b.dataset.mode === s.mode))));
     document.getElementById('roleText').textContent = s.role || '无';
     document.getElementById('roleModeText').textContent = s.roleMode === 'silent' ? '静默' : '正常';
