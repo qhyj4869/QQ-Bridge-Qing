@@ -1781,6 +1781,7 @@ button:active:not(:disabled) {
       <button data-view="usage" class="nav-item"><span class="nav-icon" aria-hidden="true">◧</span>令牌与花费</button>
       <button data-view="access" class="nav-item"><span class="nav-icon" aria-hidden="true">⊙</span>访问与安全</button>
       <button data-view="operations" class="nav-item"><span class="nav-icon" aria-hidden="true">⌘</span>调试与运维</button>
+      <button data-view="models" class="nav-item"><span class="nav-icon" aria-hidden="true">◉</span>模型管理</button>
       <button data-view="plugins" class="nav-item"><span class="nav-icon" aria-hidden="true">⌗</span>插件</button>
       <button data-view="reference" class="nav-item"><span class="nav-icon" aria-hidden="true">ⓘ</span>工具参考</button>
     </nav>
@@ -2481,7 +2482,18 @@ button:active:not(:disabled) {
       </div>
       <div class="meta">静默时群友消息不投递 agent，仅管理员可对话。</div>
     </section>
-<section id="section-dsh" data-page="overview" class="card span-all">
+<section id="section-models" data-page="models" class="card span-all">
+      <h2 data-note="下一条消息生效">模型管理</h2>
+      <div class="meta">模型、思考强度均从 DSH 实时目录选择；保存仅更新 QQ Bridge 配置，不立即调用 DSH。已有会话会在下一条消息时切换。该次切换会调用 DSH selectModel 并更新全局默认模型，因此 Web GUI 新建会话也会受影响。</div>
+      <div class="row" style="margin-top:12px"><label for="modelProvider" style="flex:0 0 110px">Provider</label><select id="modelProvider" aria-label="模型 Provider"></select></div>
+      <div class="row"><label for="modelName" style="flex:0 0 110px">模型</label><select id="modelName" aria-label="模型"></select></div>
+      <div class="meta" id="modelDescription"></div>
+      <div class="row"><label for="modelEffort" style="flex:0 0 110px">思考强度</label><select id="modelEffort" aria-label="思考强度"></select></div>
+      <div class="meta" id="modelCatalogStatus">正在读取 DSH 模型目录…</div>
+      <div class="row" style="margin-top:10px"><button id="modelSave" class="primary" disabled>保存模型设置</button><button id="modelReload">重新读取</button><span class="meta" id="modelMsg" role="status"></span></div>
+      <div class="meta" id="modelGlobalWarning"></div>
+    </section>
+    <section id="section-dsh" data-page="overview" class="card span-all">
       <h2 data-note="下一条消息生效">DSH 模型与思考强度</h2>
       <div class="meta">模型：<span id="dshModelText">-</span> ｜ 提供方：<span id="dshProviderText">-</span></div>
       <div class="row" style="margin-top:10px">
@@ -3018,6 +3030,80 @@ async function refreshDshModel() {
     document.getElementById('dshEffortMsg').textContent = '读取失败：' + (error?.message ?? error);
   }
 }
+
+// ── 模型管理：目录驱动选择，后端再次校验 ──────────────────────────────────
+let dshModelState = null;
+let dshModelDirty = false;
+function selectedCatalogModel() {
+  const group = dshModelState?.catalogProviders?.find((item) => item.id === document.getElementById('modelProvider').value);
+  return group?.models?.find((item) => item.id === document.getElementById('modelName').value) ?? null;
+}
+function renderModelSelectors({ preserve = false } = {}) {
+  const providerSel = document.getElementById('modelProvider');
+  const modelSel = document.getElementById('modelName');
+  const previousProvider = preserve ? providerSel.value : dshModelState?.provider;
+  const previousModel = preserve ? modelSel.value : dshModelState?.model;
+  const groups = dshModelState?.catalogProviders ?? [];
+  providerSel.replaceChildren(...groups.map((g) => { const o = document.createElement('option'); o.value = g.id; o.textContent = `${g.name} (${g.id})`; return o; }));
+  providerSel.value = groups.some((g) => g.id === previousProvider) ? previousProvider : (groups[0]?.id ?? '');
+  const group = groups.find((g) => g.id === providerSel.value);
+  const models = group?.models ?? [];
+  modelSel.replaceChildren(...models.map((m) => { const o = document.createElement('option'); o.value = m.id; o.textContent = `${m.name} (${m.id})`; return o; }));
+  modelSel.value = models.some((m) => m.id === previousModel) ? previousModel : (models[0]?.id ?? '');
+  const selected = selectedCatalogModel();
+  document.getElementById('modelDescription').textContent = selected?.description ?? '';
+  const effortSel = document.getElementById('modelEffort');
+  const efforts = selected?.reasoning?.efforts ?? [];
+  const available = [...efforts.map((e) => e.id), 'none'];
+  let current = preserve ? effortSel.value : (dshModelState?.reasoningEffort ?? 'none');
+  if (!available.includes(current)) current = selected?.reasoning?.defaultEffort && available.includes(selected.reasoning.defaultEffort) ? selected.reasoning.defaultEffort : 'none';
+  effortSel.replaceChildren(...available.map((id) => { const o = document.createElement('option'); o.value = id; const info = efforts.find((e) => e.id === id); o.textContent = id === 'none' ? '不指定（跟随模型）' : `${info?.name || id}${id === selected?.reasoning?.defaultEffort ? '（模型默认）' : ''}`; if (info?.description) o.title = info.description; return o; }));
+  effortSel.value = current;
+  document.getElementById('modelSave').disabled = !dshModelState?.catalogAvailable;
+}
+async function refreshModels({ preserveMessage = false } = {}) {
+  const status = document.getElementById('modelCatalogStatus');
+  const save = document.getElementById('modelSave');
+  save.disabled = true;
+  try {
+    const r = await api('/api/dsh/model');
+    dshModelState = r;
+    renderModelSelectors();
+    status.textContent = r.catalogAvailable ? `目录已加载：${r.catalogProviders.length} 个 Provider` : `无法读取模型目录${r.catalogError ? `：${r.catalogError}` : ''}；模型选择与保存已禁用。`;
+    document.getElementById('modelGlobalWarning').textContent = r.globalSideEffect ? '提醒：保存后首次由 Bridge 选择模型时，DSH 还会更新全局默认；Web GUI 新建会话的默认模型也会改变。' : '';
+    dshModelDirty = false;
+    if (!preserveMessage) document.getElementById('modelMsg').textContent = '';
+    // 保留总览中原有思考强度入口，避免旧版书签/导航行为改变。
+    refreshDshModel();
+  } catch (error) {
+    dshModelState = null;
+    status.textContent = `读取模型目录失败：${error?.message ?? error}；不能安全选择模型。`;
+    document.getElementById('modelMsg').textContent = '';
+  }
+}
+function markModelDirty() {
+  dshModelDirty = true;
+  const save = document.getElementById('modelSave');
+  save.disabled = !dshModelState?.catalogAvailable;
+  document.getElementById('modelMsg').textContent = '有未保存的更改';
+}
+document.getElementById('modelProvider').addEventListener('change', () => { renderModelSelectors({ preserve: true }); markModelDirty(); });
+document.getElementById('modelName').addEventListener('change', () => { renderModelSelectors({ preserve: true }); markModelDirty(); });
+document.getElementById('modelEffort').addEventListener('change', markModelDirty);
+document.getElementById('modelReload').addEventListener('click', refreshModels);
+document.getElementById('modelSave').addEventListener('click', async () => {
+  const msg = document.getElementById('modelMsg');
+  const model = selectedCatalogModel();
+  if (!model || !dshModelState?.catalogAvailable) { msg.textContent = '模型目录不可用，未保存。'; return; }
+  const button = document.getElementById('modelSave'); button.disabled = true; msg.textContent = '保存中…';
+  try {
+    const r = await api('/api/dsh/model', 'POST', { provider: document.getElementById('modelProvider').value, model: document.getElementById('modelName').value, reasoningEffort: document.getElementById('modelEffort').value });
+    dshModelState = { ...dshModelState, ...r };
+    dshModelDirty = false;
+    msg.textContent = `已保存：${r.provider}/${r.model} · 下一条消息应用`;
+    refreshModels({ preserveMessage: true });
+  } catch (error) { msg.textContent = `保存失败：${error?.message ?? error}`; button.disabled = false; }
+});
 
 async function refreshWhitelist() {
   try {
@@ -4477,6 +4563,7 @@ const consolePages = {
   usage: ['令牌与花费', '每一次思考，都算得清楚。', '实时查看 AI 的 token 消耗与花费，可下钻到每个群、每个好友、每一轮对话。'],
   access: ['访问与安全', '明确边界，安心连接。', '管理允许对话的对象、管理员权限与控制台访问凭证。'],
   operations: ['调试与运维', '让桥接，始终井然有序。', '测试消息、引导 AI，或维护桥接进程与会话工作区。'],
+  models: ['模型管理', '为对话选择合适的模型。', '从 DSH 模型目录选择 provider、模型与思考强度。'],
   plugins: ['插件系统', '让桥接，按你的方式生长。', '查看桥接进程侧已经加载了哪些插件、它们注册了哪些斜杠命令与钩子，以及有没有插件加载失败。'],
   reference: ['工具参考', '每一种能力，都清晰可见。', '查看桥接提供给 DSH 的 MCP 工具与用途。']
 };
@@ -4509,6 +4596,7 @@ function setConsolePage(page, { updateHash = true, focus = false, target = '' } 
   if (page === 'social-v2' && typeof loadVoiceLibrary === 'function') loadVoiceLibrary();
   // 插件状态只在进页时读一次：它是进程启动时的快照，轮询没有意义。
   if (page === 'plugins' && typeof refreshPlugins === 'function') refreshPlugins();
+  if (page === 'models' && typeof refreshModels === 'function') refreshModels();
   if (focus) {
     document.getElementById('mainContent').focus({ preventScroll: true });
     document.getElementById(target || 'mainContent')?.scrollIntoView({ block: 'start', behavior: 'instant' });

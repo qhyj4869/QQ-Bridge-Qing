@@ -4836,12 +4836,24 @@ async function main() {
           let labels = {};
           let providerDefault = null;
           let catalogSource = 'fallback';
+          let catalogProviders = [];
+          let catalogError = null;
           try {
             if (!modelCatalogInFlight) {
               modelCatalogInFlight = withTimeout(fetchModelCatalog(), 3000, 'session/modelCatalog')
                 .finally(() => { modelCatalogInFlight = null; });
             }
             const catalog = unwrap(await modelCatalogInFlight, 'session.modelCatalog');
+            catalogProviders = (catalog?.groups ?? []).filter((g) => typeof g?.id === 'string').map((g) => ({
+              id: g.id, name: String(g.name ?? g.id),
+              models: (g.models ?? []).filter((m) => typeof m?.id === 'string').map((m) => ({
+                id: m.id, name: String(m.name ?? m.id), description: String(m.description ?? ''),
+                reasoning: m.reasoning && Array.isArray(m.reasoning.efforts) ? {
+                  efforts: m.reasoning.efforts.filter((e) => typeof e?.id === 'string' && e.id).map((e) => ({ id: e.id, name: String(e.name ?? e.id), description: String(e.description ?? '') })),
+                  defaultEffort: m.reasoning.defaultEffort ?? null,
+                } : null,
+              })),
+            }));
             const group = (catalog?.groups ?? []).find((g) => g?.id === provider);
             const entry = (group?.models ?? []).find((m) => m?.id === model);
             const efforts = entry?.reasoning?.efforts;
@@ -4857,6 +4869,7 @@ async function main() {
           } catch (error) {
             // 同一条失败原因只记一次：控制台每次刷新都会打这条接口，否则日志会被刷爆。
             const reason = String(error?.message ?? error);
+            catalogError = reason;
             if (!modelCatalogErrorLogged.has(reason)) {
               modelCatalogErrorLogged.add(reason);
               log(`读取 DSH 模型能力失败，思考强度暂用内置清单：${reason}`);
@@ -4872,10 +4885,50 @@ async function main() {
             default: REASONING_EFFORT_DEFAULT,
             providerDefault,
             catalogSource,
+            catalogProviders,
+            catalogAvailable: catalogProviders.length > 0,
+            catalogError,
             // selectModel 会同时写会话级与 DSH 全局默认（~/.dsh/settings.yaml 的 agent-default-model），
             // 控制台要把这点明确告诉管理员，避免「只想调 QQ 助手却改了 Web GUI 新会话默认」的意外。
             globalSideEffect: true,
           });
+          return;
+        }
+        if (req.method === 'POST' && url.pathname === '/api/dsh/model') {
+          const body = await readBody();
+          const provider = typeof body.provider === 'string' ? body.provider.trim() : '';
+          const model = typeof body.model === 'string' ? body.model.trim() : '';
+          if (!provider || !model) { sendJson({ ok: false, error: 'provider 和 model 必须提供' }, 400); return; }
+          let catalog;
+          try {
+            if (!modelCatalogInFlight) modelCatalogInFlight = withTimeout(fetchModelCatalog(), 3000, 'session/modelCatalog').finally(() => { modelCatalogInFlight = null; });
+            catalog = unwrap(await modelCatalogInFlight, 'session.modelCatalog');
+          } catch (error) { sendJson({ ok: false, error: `无法读取 DSH 模型目录，未保存：${error?.message ?? error}` }, 503); return; }
+          const group = (catalog?.groups ?? []).find((g) => g?.id === provider);
+          const entry = (group?.models ?? []).find((m) => m?.id === model);
+          if (!entry) { sendJson({ ok: false, error: '所选 provider/model 不在当前 DSH 模型目录中，未保存' }, 400); return; }
+          let effort;
+          const effortSupported = entry.reasoning === undefined || Array.isArray(entry.reasoning?.efforts);
+          const advertisedEfforts = (entry.reasoning?.efforts ?? []).map((e) => e?.id).filter((id) => typeof id === 'string');
+          try {
+            effort = body.reasoningEffort === undefined
+              ? String(cfg.dsh?.reasoningEffort || REASONING_EFFORT_DEFAULT)
+              : normalizeReasoningEffort(body.reasoningEffort);
+          } catch (error) { sendJson({ ok: false, error: error?.message ?? '思考强度无效' }, 400); return; }
+          const allowed = new Set([REASONING_EFFORT_NONE, ...advertisedEfforts]);
+          if (effortSupported && !allowed.has(effort)) { sendJson({ ok: false, error: '该模型不支持所选思考强度' }, 400); return; }
+          const configFile = path.join(ROOT, 'config.json');
+          let file;
+          try { file = readConfigObject(configFile); }
+          catch (error) { sendJson({ ok: false, error: `config.json 读取失败，未保存：${error?.message ?? error}` }, 500); return; }
+          file.dsh = { ...(file.dsh ?? {}), provider, model, reasoningEffort: effort };
+          try { atomicWriteJson(configFile, file); }
+          catch (error) { sendJson({ ok: false, error: `config.json 写入失败：${error?.message ?? error}` }, 500); return; }
+          cfg.dsh = { ...(cfg.dsh ?? {}), provider, model, reasoningEffort: effort };
+          modelSelectionEpoch += 1;
+          modelReasoningCache = { key: `${provider}/${model}`, at: Date.now(), value: { supported: effortSupported, efforts: advertisedEfforts, defaultEffort: entry.reasoning?.defaultEffort ?? null } };
+          log(`控制台：DSH 模型已设为 ${provider}/${model}（思考强度 ${effort}，对已有会话于下一条消息生效）`);
+          sendJson({ ok: true, provider, model, reasoningEffort: effort, applies: 'next-message', globalSideEffect: true });
           return;
         }
         if (req.method === 'POST' && url.pathname === '/api/dsh/effort') {

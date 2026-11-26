@@ -346,7 +346,7 @@ await test('malformed HTTP request targets return 400 without hanging', async (h
 // 因此仅靠控制台令牌挡不住 QQ 群里的 AI。人格/提示词/思考强度/白名单/重启等管理端点
 // 必须对 agent token 一律 403，否则 AI 能改写自己的系统提示词或给自己提权。
 {
-  const h = await bridgeHarness();
+  const h = await bridgeHarness({ config: { dsh: { provider: 'old-provider', model: 'old-model', reasoningEffort: 'none' } } });
   const server = h.startConsoleServer();
   try {
     if (!server.listening) await new Promise((resolve) => server.once('listening', resolve));
@@ -372,7 +372,7 @@ await test('malformed HTTP request targets return 400 without hanging', async (h
       ['POST', '/api/roles/rename'], ['POST', '/api/roles/delete'],
       ['GET', '/api/preset/sim-prompt'], ['POST', '/api/preset/sim-prompt'],
       ['GET', '/api/preset/sim-prompt/backups'], ['POST', '/api/preset/sim-prompt/restore'],
-      ['GET', '/api/dsh/model'], ['POST', '/api/dsh/effort'],
+      ['GET', '/api/dsh/model'], ['POST', '/api/dsh/model'], ['POST', '/api/dsh/effort'],
       ['GET', '/api/whitelist'], ['POST', '/api/whitelist'], ['POST', '/api/restart'],
       ['POST', '/api/console/token'], ['GET', '/api/role'], ['POST', '/api/role'],
     ];
@@ -398,8 +398,18 @@ await test('malformed HTTP request targets return 400 without hanging', async (h
     const adminOk = await call('/api/dsh/model', 'GET', adminOnly);
     assert.equal(adminOk.status, 200, '管理员应能访问 /api/dsh/model');
     const modelView = JSON.parse(adminOk.body);
-    assert.deepEqual(modelView.options, ['low', 'xHigh', 'HIGH', 'Low', 'MAX', 'none'], '#153 保留适配器档位并始终提供不下发选项');
-    assert.equal(modelView.providerDefault, 'xHigh');
+    assert.deepEqual(modelView.options, ['low', 'high', 'max', 'none'], '#153 保留当前目录档位并始终提供不下发选项');
+    assert.equal(modelView.catalogAvailable, true);
+    assert.deepEqual(Array.from(modelView.catalogProviders[0].models, (m) => m.id), ['deepseek-flash']);
+    const validModelSave = await call('/api/dsh/model', 'POST', adminOnly, { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'xHigh' });
+    assert.equal(validModelSave.status, 200);
+    assert.equal(h.cfg.dsh.provider, 'deepseek-official');
+    assert.equal(h.cfg.dsh.model, 'deepseek-flash');
+    assert.equal(h.cfg.dsh.reasoningEffort, 'xHigh');
+    const rejectedModel = await call('/api/dsh/model', 'POST', adminOnly, { provider: 'deepseek-official', model: 'made-up', reasoningEffort: 'none' });
+    assert.equal(rejectedModel.status, 400);
+    assert.equal(h.cfg.dsh.model, 'deepseek-flash', '目录外模型不能改配置');
+    assert.equal(modelView.providerDefault, null);
     h.api.callUnary = async () => ({ result: { ok: true, value: { groups: [{ id: 'deepseek-official', models: [{
       id: 'deepseek-flash', name: 'Model without reasoning controls'
     }] }] } } });

@@ -436,15 +436,20 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
             return json({ ok: true, backups: [{ file: `${preset}.agent.cordis.yml.fixture`, mtime: Date.parse(timestamp) }] });
           }
           case '/api/dsh/model': return json({
-            provider: 'deepseek-official',
-            model: 'deepseek-flash',
-            reasoningEffort: state.dshEffort,
+            provider: state.model?.provider ?? 'deepseek-official',
+            model: state.model?.model ?? 'deepseek-flash',
+            reasoningEffort: state.model?.reasoningEffort ?? state.dshEffort,
             options: ['low', 'medium', 'high', 'max', 'none'],
             labels: { low: { name: 'Low', description: 'routine' }, medium: { name: 'Medium', description: 'adapter-owned effort' }, high: { name: 'High', description: 'default balance' }, max: { name: 'Max', description: 'hardest tasks' } },
             default: 'max',
             providerDefault: 'high',
             catalogSource: 'dsh',
             globalSideEffect: true,
+            catalogAvailable: true,
+            catalogProviders: [{ id: 'deepseek-official', name: 'DeepSeek Official', models: [
+              { id: 'deepseek-flash', name: 'DeepSeek Flash', description: '快速模型', reasoning: { efforts: ['low','medium','high','max'].map((id) => ({ id, name: id })), defaultEffort: 'high' } },
+              { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro', description: '推理模型', reasoning: { efforts: ['high','max'].map((id) => ({ id, name: id })), defaultEffort: 'max' } },
+            ] }],
           });
           case '/api/whitelist': return json(state.whitelist);
           case '/api/sessions': return json({ sessions: state.sessions });
@@ -542,6 +547,7 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
             return json({ ok: true, restoredFrom: `${preset}.agent.cordis.yml.fixture`, requiresRestart: true });
           }
           case '/api/dsh/effort': state.dshEffort = body.reasoningEffort; return json({ ok: true, reasoningEffort: body.reasoningEffort });
+          case '/api/dsh/model': state.model = { provider: body.provider, model: body.model, reasoningEffort: body.reasoningEffort }; state.dshEffort = body.reasoningEffort; return json({ ok: true, ...state.model, applies: 'next-message', globalSideEffect: true });
           case '/api/role-mode': state.roleMode = body.mode; return json({ ok: true });
           case '/api/whitelist': state.whitelist = body; return json({ ok: true });
           case '/api/social': state.social = body; return json({ ok: true });

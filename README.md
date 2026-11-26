@@ -64,7 +64,7 @@ Copy-Item config.example.json config.json
 | `ownerQQ` | 管理员 QQ 号；多个管理员用逗号分隔（`"123,456"`）或写成数组（`[123,456]`），权限完全相同 |
 | `allow.private` / `allow.groups` | 允许接入的 QQ 号 / 群号；默认空白名单不响应任何会话 |
 
-同机运行时，`dsh.authToken` 通常留空，由桥接使用本机 DSH 凭据完成鉴权。完整配置与连接排查见[安装指南](docs/guides/DSH_SETUP.md)。
+同机运行时，`dsh.authToken` 通常留空，由桥接使用本机 DSH 凭据完成鉴权。管理员可在控制台「模型管理」页从 DSH 实时目录选择 Provider、模型与思考强度；保存先写入 `config.json`，既有 QQ 会话在下一条消息应用（无需重启）。届时 DSH `selectModel` 也会更新全局默认模型，影响 Web GUI 新建会话。完整配置与连接排查见[安装指南](docs/guides/DSH_SETUP.md)。
 
 ### 3. 安装 DSH 插件
 

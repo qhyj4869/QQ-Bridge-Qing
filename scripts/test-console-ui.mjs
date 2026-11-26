@@ -14,7 +14,7 @@ const args = process.argv.slice(2);
 const original = args.includes('--original');
 const record = args.includes('--record-baseline');
 const artifacts = args.find(x => x.startsWith('--artifacts='))?.slice('--artifacts='.length);
-const views = ['overview', 'sessions', 'persona', 'social-v2', 'social-v1', 'slang', 'usage', 'access', 'operations', 'reference'];
+const views = ['overview', 'sessions', 'persona', 'social-v2', 'social-v1', 'slang', 'usage', 'access', 'operations', 'models', 'reference'];
 const legacyIds = JSON.parse((await readFile(join(here, 'console-ui-legacy-ids.json'), 'utf8')).replace(/^\uFEFF/, ''));
 const baselinePath = join(here, 'console-ui-contracts.json');
 if (record && !original) throw new Error('--record-baseline requires --original; only the pre-redesign console can define the baseline.');
@@ -546,6 +546,32 @@ try {
     await page.locator('#roleInjectMax').fill('6000');
     await page.locator('#roleInjectMaxSave').click();
     await page.waitForFunction(() => document.getElementById('roleInjectMaxMsg').textContent.includes('6000'));
+  });
+
+  if (!original) await test('模型页从 DSH 目录选择、联动思考强度并保存到后端', async () => {
+    await navigate('models');
+    await page.waitForFunction(() => document.querySelectorAll('#modelProvider option').length > 0);
+    assert.equal(await page.locator('#modelProvider option').count(), 1);
+    assert.equal(await page.locator('#modelName option').count(), 2);
+    assert.match(await page.locator('#modelGlobalWarning').textContent(), /全局默认/);
+    await page.locator('#modelName').selectOption('deepseek-v4-pro');
+    assert.deepEqual(await page.locator('#modelEffort option').evaluateAll(nodes => nodes.map(n => n.value)), ['high','max','none']);
+    await page.locator('#modelEffort').selectOption('max');
+    const [saved] = await Promise.all([
+      page.waitForResponse(r => new URL(r.url()).pathname === '/api/dsh/model' && r.request().method() === 'POST'),
+      page.locator('#modelSave').click(),
+    ]);
+    assert.equal(saved.status(), 200);
+    assert.equal((await saved.json()).model, 'deepseek-v4-pro');
+    assert.match(await page.locator('#modelMsg').textContent(), /下一条消息应用/);
+    await page.locator('#modelName').selectOption('deepseek-flash');
+    await page.locator('#modelEffort').selectOption('medium');
+    const before = fixture.requests.length;
+    await page.route('**/api/dsh/model', route => route.fulfill({ json: { provider:'deepseek-official',model:'deepseek-flash',reasoningEffort:'high',catalogAvailable:false,catalogProviders:[],catalogError:'offline',globalSideEffect:true,options:['none'] } }));
+    await page.evaluate(() => refreshModels());
+    assert.equal(await page.locator('#modelSave').isDisabled(), true);
+    await page.unroute('**/api/dsh/model');
+    assert(before > 0);
   });
 
   if (!original) await test('思考强度：支持 DSH 自定义档位与显式不下发，默认 max 不变', async () => {
