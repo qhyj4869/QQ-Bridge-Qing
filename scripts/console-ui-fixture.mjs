@@ -435,6 +435,7 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
             const preset = url.searchParams.get('preset') === 'qq-chat' ? 'qq-chat' : 'qq-chat-v2';
             return json({ ok: true, backups: [{ file: `${preset}.agent.cordis.yml.fixture`, mtime: Date.parse(timestamp) }] });
           }
+          case '/api/dsh/models-admin': return json({ ok: true, providers: [{ id: 'deepseek-official', name: 'DeepSeek Official', models: [{ id: 'deepseek-flash', name: 'DeepSeek Flash' }, { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro' }] }], applies: 'live' });
           case '/api/dsh/model': return json({
             provider: state.model?.provider ?? 'deepseek-official',
             model: state.model?.model ?? 'deepseek-flash',
@@ -547,6 +548,7 @@ export async function startConsoleFixture({ port = 0, original = false, htmlPath
             return json({ ok: true, restoredFrom: `${preset}.agent.cordis.yml.fixture`, requiresRestart: true });
           }
           case '/api/dsh/effort': state.dshEffort = body.reasoningEffort; return json({ ok: true, reasoningEffort: body.reasoningEffort });
+          case '/api/dsh/models-admin': return json({ ok: true, action: body.action, provider: body.provider, modelId: body.model?.id ?? body.modelId, applies: 'live' });
           case '/api/dsh/model': state.model = { provider: body.provider, model: body.model, reasoningEffort: body.reasoningEffort }; state.dshEffort = body.reasoningEffort; return json({ ok: true, ...state.model, applies: 'next-message', globalSideEffect: true });
           case '/api/role-mode': state.roleMode = body.mode; return json({ ok: true });
           case '/api/whitelist': state.whitelist = body; return json({ ok: true });

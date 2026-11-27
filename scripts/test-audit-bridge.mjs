@@ -372,7 +372,7 @@ await test('malformed HTTP request targets return 400 without hanging', async (h
       ['POST', '/api/roles/rename'], ['POST', '/api/roles/delete'],
       ['GET', '/api/preset/sim-prompt'], ['POST', '/api/preset/sim-prompt'],
       ['GET', '/api/preset/sim-prompt/backups'], ['POST', '/api/preset/sim-prompt/restore'],
-      ['GET', '/api/dsh/model'], ['POST', '/api/dsh/model'], ['POST', '/api/dsh/effort'],
+      ['GET', '/api/dsh/model'], ['POST', '/api/dsh/model'], ['POST', '/api/dsh/effort'], ['GET', '/api/dsh/models-admin'], ['POST', '/api/dsh/models-admin'],
       ['GET', '/api/whitelist'], ['POST', '/api/whitelist'], ['POST', '/api/restart'],
       ['POST', '/api/console/token'], ['GET', '/api/role'], ['POST', '/api/role'],
     ];
@@ -388,6 +388,34 @@ await test('malformed HTTP request targets return 400 without hanging', async (h
     // 允许面：AI 真正需要的只读接口不应被误伤
     const allowed = await call('/api/status', 'GET', asAgent);
     assert.equal(allowed.status, 200, '/api/status 应对 agent token 放行');
+    // DSH 模型生命周期管理只操作 llm-pi-ai 的模型列表，并用 revision 并发保护。
+    let providerModels = [{ id: 'model-a', name: 'Model A' }, { id: 'model-b', name: 'Model B' }];
+    let settingsRevision = 7;
+    h.cfg.dsh.provider = 'fixture'; h.cfg.dsh.model = 'model-a';
+    h.api.callUnary = async (method, params) => {
+      if (method === 'settings.describe') return { result: { ok: true, value: { namespaces: [{ ns: 'llm-pi-ai', revision: settingsRevision, user: { providers: { fixture: { displayName: 'Fixture', api: 'openai-completions', apiKeyEnv: 'SECRET_ENV_REF', models: providerModels } } } }] } } };
+      if (method === 'settings.mutate') { assert.equal(params.expectedRevision, settingsRevision); assert.deepEqual(Array.from(params.ops[0].path), ['providers','fixture','models']); providerModels = params.ops[0].value; settingsRevision++; return { result: { ok: true, value: { revision: settingsRevision } } }; }
+      if (method === 'session.modelCatalog') return { result: { ok: true, value: { default: { provider: 'elsewhere', model: 'elsewhere-model' }, groups: [{ id: 'fixture', models: providerModels.map((m) => ({ id: m.id, name: m.name })) }] } } };
+      throw new Error(`unexpected DSH RPC: ${method}`);
+    };
+    const listModels = JSON.parse((await call('/api/dsh/models-admin', 'GET', adminOnly)).body);
+    assert.equal(listModels.ok, true);
+    assert.equal(JSON.stringify(listModels).includes('SECRET_ENV_REF'), false, 'provider credentials refs must not leak');
+    const added = await call('/api/dsh/models-admin', 'POST', adminOnly, { action: 'add', provider: 'fixture', model: { id: 'model-c', name: 'Model C', contextWindow: 32768 } });
+    assert.equal(added.status, 200, 'valid add must mutate the DSH provider models');
+    assert.deepEqual(Array.from(providerModels, (m) => m.id), ['model-a','model-b','model-c']);
+    assert.equal(settingsRevision, 8);
+    const duplicate = await call('/api/dsh/models-admin', 'POST', adminOnly, { action: 'add', provider: 'fixture', model: { id: 'model-c', name: 'Model C' } });
+    assert.equal(duplicate.status, 409, 'duplicate model ids rejected');
+    const activeDelete = await call('/api/dsh/models-admin', 'POST', adminOnly, { action: 'delete', provider: 'fixture', modelId: 'model-a' });
+    assert.equal(activeDelete.status, 409, 'current Bridge model cannot be deleted');
+    const deleted = await call('/api/dsh/models-admin', 'POST', adminOnly, { action: 'delete', provider: 'fixture', modelId: 'model-b' });
+    assert.equal(deleted.status, 200, 'valid delete must mutate DSH settings');
+    assert.deepEqual(Array.from(providerModels, (m) => m.id), ['model-a','model-c']);
+    const lastDelete = await call('/api/dsh/models-admin', 'POST', adminOnly, { action: 'delete', provider: 'fixture', modelId: 'model-a' });
+    assert.equal(lastDelete.status, 409, 'last provider model cannot be deleted');
+    const badField = await call('/api/dsh/models-admin', 'POST', adminOnly, { action: 'add', provider: 'fixture', model: { id: 'bad', name: 'Bad', apiKey: 'nope' } });
+    assert.equal(badField.status, 400, 'arbitrary fields and secrets rejected');
     // 同一批管理端点，管理员（仅控制台令牌）应可正常访问
     h.api.callUnary = async (method) => {
       assert.equal(method, 'session.modelCatalog');

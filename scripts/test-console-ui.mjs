@@ -572,6 +572,18 @@ try {
     assert.equal(await page.locator('#modelSave').isDisabled(), true);
     await page.unroute('**/api/dsh/model');
     assert(before > 0);
+    await page.unroute('**/api/dsh/model');
+    await navigate('models');
+    await page.locator('#modelAdminId').fill('vendor-model-v1');
+    await page.locator('#modelAdminName').fill('Vendor Model V1');
+    page.once('dialog', dialog => dialog.accept());
+    const [added] = await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname === '/api/dsh/models-admin' && r.request().method() === 'POST'), page.locator('#modelAdminAdd').click()]);
+    assert.equal(added.status(), 200);
+    assert.match(await page.locator('#modelAdminMsg').textContent(), /已加入/);
+    assert.equal(await page.locator('#modelAdminTable [data-delete-model]').count(), 2);
+    page.once('dialog', dialog => dialog.accept());
+    const [deleted] = await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname === '/api/dsh/models-admin' && r.request().method() === 'POST'), page.locator('#modelAdminTable [data-delete-model="deepseek-v4-pro"]').click()]);
+    assert.equal(deleted.status(), 200);
   });
 
   if (!original) await test('思考强度：支持 DSH 自定义档位与显式不下发，默认 max 不变', async () => {

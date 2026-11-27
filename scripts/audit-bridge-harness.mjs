@@ -105,7 +105,13 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     },
     respond: async (params) => { calls.responded.push(params); return success({}); },
     stopSessionWork: async (sessionId) => { calls.cancelled.push(sessionId); return { removed: 0 }; },
-    callUnary: async (method, params) => { calls.cancelled.push({ method, params }); return success({ accepted: true }); },
+    callUnary: async (method, params) => {
+      calls.cancelled.push({ method, params });
+      if (method === 'settings.describe') return success({ namespaces: [{ ns: 'llm-pi-ai', revision: 7, user: { providers: { fixture: { displayName: 'Fixture', models: [{ id: 'model-a', name: 'Model A' }, { id: 'model-b', name: 'Model B' }] } } } }] });
+      if (method === 'settings.mutate') return success({ ns: params.ns, revision: params.expectedRevision + 1 });
+      if (method === 'session.modelCatalog') return success({ default: { provider: 'elsewhere', model: 'elsewhere-model' }, groups: [{ id: 'fixture', models: [{ id: 'model-a' }, { id: 'model-b' }, { id: 'model-c' }] }] });
+      return success({ accepted: true });
+    },
   };
   class FakeBot {
     async sendPrivateMessage(id, text) { calls.sent.push({ kind: 'private', id, text }); }
@@ -252,6 +258,7 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
   // #83 把模块级 sendChain 换成按会话 Map 后，语音/表情发送里的两处赋值没写 let，
   // 测试全绿、生产必炸）。夹具必须与生产同模式。
   vm.runInContext('"use strict";\n' + source + '\nglobalThis.auditReady = main();', context);
+
   const bridge = await context.auditReady;
   bridge.setPresets(['standard', 'qq-chat', 'qq-chat-v2']);
   bridge.setReady(true);

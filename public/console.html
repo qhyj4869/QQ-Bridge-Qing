@@ -2492,6 +2492,19 @@ button:active:not(:disabled) {
       <div class="meta" id="modelCatalogStatus">正在读取 DSH 模型目录…</div>
       <div class="row" style="margin-top:10px"><button id="modelSave" class="primary" disabled>保存模型设置</button><button id="modelReload">重新读取</button><span class="meta" id="modelMsg" role="status"></span></div>
       <div class="meta" id="modelGlobalWarning"></div>
+      <hr>
+      <h3>添加模型（现有 Provider）</h3>
+      <div class="meta">仅添加模型路由配置，不新增 Provider 或 API Key。请确认该上游 API 已支持此模型 ID。修改即时写入 DSH 设置并刷新目录。</div>
+      <div class="row"><label for="modelAdminProvider" style="flex:0 0 110px">Provider</label><select id="modelAdminProvider"></select></div>
+      <div class="row"><label for="modelAdminId" style="flex:0 0 110px">模型 ID</label><input id="modelAdminId" maxlength="128" placeholder="例如 vendor-model-v1"></div>
+      <div class="row"><label for="modelAdminName" style="flex:0 0 110px">显示名称</label><input id="modelAdminName" maxlength="128" placeholder="例如 Vendor Model V1"></div>
+      <div class="row"><label for="modelAdminContext" style="flex:0 0 110px">上下文窗口（可选）</label><input id="modelAdminContext" type="number" min="1" max="2147483647"></div>
+      <div class="row"><label for="modelAdminMaxTokens" style="flex:0 0 110px">最大输出 token（可选）</label><input id="modelAdminMaxTokens" type="number" min="1" max="2147483647"></div>
+      <div class="row"><label for="modelAdminInput" style="flex:0 0 110px">输入模态</label><select id="modelAdminInput"><option value="text">文本</option><option value="text,image">文本 + 图片</option></select></div>
+      <div class="row"><button id="modelAdminAdd" class="primary">添加到 DSH 目录</button><span class="meta" id="modelAdminMsg" role="status"></span></div>
+      <h3 style="margin-top:16px">删除模型</h3>
+      <div class="meta">只从选中的现有 Provider 删除指定模型。不能删除 Provider 最后一个模型、QQ Bridge 当前模型或 DSH 全局默认模型。</div>
+      <div id="modelAdminTable" class="tool-log-table"><span class="meta">正在读取…</span></div>
     </section>
     <section id="section-dsh" data-page="overview" class="card span-all">
       <h2 data-note="下一条消息生效">DSH 模型与思考强度</h2>
@@ -3061,6 +3074,49 @@ function renderModelSelectors({ preserve = false } = {}) {
   effortSel.value = current;
   document.getElementById('modelSave').disabled = !dshModelState?.catalogAvailable;
 }
+let modelAdminState = null;
+function renderModelAdmin() {
+  const providers = modelAdminState?.providers ?? [];
+  const select = document.getElementById('modelAdminProvider');
+  const previous = select.value;
+  select.replaceChildren(...providers.map((p) => { const o = document.createElement('option'); o.value = p.id; o.textContent = `${p.name} (${p.id})`; return o; }));
+  select.value = providers.some((p) => p.id === previous) ? previous : (providers[0]?.id ?? '');
+  const provider = providers.find((p) => p.id === select.value);
+  const table = document.getElementById('modelAdminTable');
+  if (!provider || !provider.models.length) { table.innerHTML = '<span class="meta">此 Provider 尚無可管理模型。</span>'; return; }
+  table.innerHTML = `<table><thead><tr><th>模型</th><th>ID</th><th>操作</th></tr></thead><tbody>${provider.models.map((m) => `<tr><td>${esc(m.name)}</td><td><code>${esc(m.id)}</code></td><td><button class="small" data-delete-model="${esc(m.id)}">删除</button></td></tr>`).join('')}</tbody></table>`;
+}
+async function refreshModelAdmin({ quiet = false } = {}) {
+  try { modelAdminState = await api('/api/dsh/models-admin'); renderModelAdmin(); if (!quiet) document.getElementById('modelAdminMsg').textContent = ''; }
+  catch (error) { document.getElementById('modelAdminMsg').textContent = `读取 Provider 设置失败：${error?.message ?? error}`; }
+}
+document.getElementById('modelAdminProvider').addEventListener('change', renderModelAdmin);
+document.getElementById('modelAdminAdd').addEventListener('click', async () => {
+  const provider = document.getElementById('modelAdminProvider').value;
+  const id = document.getElementById('modelAdminId').value.trim();
+  const name = document.getElementById('modelAdminName').value.trim() || id;
+  const model = { id, name };
+  const context = document.getElementById('modelAdminContext').value;
+  const maxTokens = document.getElementById('modelAdminMaxTokens').value;
+  if (context) model.contextWindow = Number(context);
+  if (maxTokens) model.maxTokens = Number(maxTokens);
+  model.input = document.getElementById('modelAdminInput').value.split(',');
+  const msg = document.getElementById('modelAdminMsg'); const button = document.getElementById('modelAdminAdd');
+  if (!provider || !id) { msg.textContent = '请填写 Provider 和模型 ID'; return; }
+  if (!confirm(`确认把模型 ${provider}/${id} 写入 DSH 配置？这是即时生效的配置变更，不会验证上游是否真的提供此模型。`)) return;
+  button.disabled = true; msg.textContent = '正在写入 DSH 设置…';
+  try { const result = await api('/api/dsh/models-admin', 'POST', { action: 'add', provider, model }); if (!result.ok) throw new Error(result.error || '添加失败'); document.getElementById('modelAdminId').value = ''; document.getElementById('modelAdminName').value = ''; document.getElementById('modelAdminContext').value = ''; document.getElementById('modelAdminMaxTokens').value = ''; msg.textContent = '模型已加入 DSH 配置并出现在目录中。'; await Promise.all([refreshModelAdmin({ quiet: true }), refreshModels({ preserveMessage: true })]); }
+  catch (error) { msg.textContent = `添加失败：${error?.message ?? error}`; }
+  finally { button.disabled = false; }
+});
+document.getElementById('modelAdminTable').addEventListener('click', async (event) => {
+  const button = event.target.closest('[data-delete-model]'); if (!button) return;
+  const provider = document.getElementById('modelAdminProvider').value; const modelId = button.getAttribute('data-delete-model');
+  if (!confirm(`确认从 DSH Provider「${provider}」删除模型「${modelId}」？此项配置变更立即生效。`)) return;
+  button.disabled = true; const msg = document.getElementById('modelAdminMsg'); msg.textContent = '正在删除…';
+  try { const result = await api('/api/dsh/models-admin', 'POST', { action: 'delete', provider, modelId }); if (!result.ok) throw new Error(result.error || '删除失败'); msg.textContent = '模型已从 DSH 配置删除。'; await Promise.all([refreshModelAdmin({ quiet: true }), refreshModels({ preserveMessage: true })]); }
+  catch (error) { msg.textContent = `删除失败：${error?.message ?? error}`; button.disabled = false; }
+});
 async function refreshModels({ preserveMessage = false } = {}) {
   const status = document.getElementById('modelCatalogStatus');
   const save = document.getElementById('modelSave');
@@ -3069,6 +3125,7 @@ async function refreshModels({ preserveMessage = false } = {}) {
     const r = await api('/api/dsh/model');
     dshModelState = r;
     renderModelSelectors();
+    await refreshModelAdmin({ quiet: true });
     status.textContent = r.catalogAvailable ? `目录已加载：${r.catalogProviders.length} 个 Provider` : `无法读取模型目录${r.catalogError ? `：${r.catalogError}` : ''}；模型选择与保存已禁用。`;
     document.getElementById('modelGlobalWarning').textContent = r.globalSideEffect ? '提醒：保存后首次由 Bridge 选择模型时，DSH 还会更新全局默认；Web GUI 新建会话的默认模型也会改变。' : '';
     dshModelDirty = false;
