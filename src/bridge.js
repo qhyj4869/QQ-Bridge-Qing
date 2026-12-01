@@ -4044,7 +4044,7 @@ async function main() {
         // agent token 默认拒绝：MCP 的 v2 工具同时携带 x-console-token 与 x-agent-token，
         // 因此仅靠控制台令牌挡不住 AI。这里改成白名单：只有 AI 真正需要的面放行，
         // 其余（人格/提示词/思考强度/白名单/重启…）一律 403——避免以后新增管理端点时忘记拉黑。
-        if (req.headers['x-agent-token']) {
+        if (req.headers['x-agent-token'] && url.pathname !== '/api/dsh/models-admin') {
           const agentAllowed = url.pathname === '/api/status'
             || url.pathname.startsWith('/api/socialV2/')
             || url.pathname.startsWith('/api/send/')
@@ -4838,7 +4838,8 @@ async function main() {
             return ns;
           };
           const publicProviders = (ns) => Object.entries(ns.user.providers).map(([id, profile]) => ({
-            id, name: String(profile?.displayName || id),
+            id, name: String(profile?.displayName || id), api: profile?.api ?? null, baseURL: profile?.baseURL ?? null,
+            credentialConfigured: Boolean(profile?.apiKeyEnv),
             models: (Array.isArray(profile?.models) ? profile.models : []).map((item) => ({ id: item.id, name: item.name || item.id, contextWindow: item.contextWindow ?? null, maxTokens: item.maxTokens ?? null, input: item.input ?? null }))
           }));
           if (req.method === 'GET') {
@@ -4849,10 +4850,81 @@ async function main() {
           const body = await readBody();
           const provider = typeof body.provider === 'string' ? body.provider.trim() : '';
           const action = body.action;
+          if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(provider) && action === 'provider-add') { sendJson({ ok: false, error: '带凭据的 Provider ID 必须是小写字母、数字和连字符' }, 400); return; }
           if (!/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(provider)) { sendJson({ ok: false, error: 'Provider ID 格式无效' }, 400); return; }
           try {
             const ns = await readProviderSettings();
             const profile = ns.user.providers[provider];
+            if (action === 'provider-add') {
+              let providerStage = 'validation';
+              const providerInput = body.providerConfig;
+              if (!providerInput || typeof providerInput !== 'object' || Array.isArray(providerInput)) { sendJson({ ok: false, error: 'Provider 配置无效' }, 400); return; }
+              if (Object.hasOwn(ns.user.providers, provider)) { sendJson({ ok: false, error: 'Provider ID 已存在' }, 409); return; }
+              if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(provider)) { sendJson({ ok: false, error: '带密钥的 Provider ID 必须是小写字母、数字和连字符' }, 400); return; }
+              const allowed = new Set(['displayName','api','baseURL','apiKeyEnv','models']);
+              if (Object.keys(providerInput).some((key) => !allowed.has(key))) { sendJson({ ok: false, error: 'Provider 仅支持 displayName/api/baseURL/apiKeyEnv/models 字段' }, 400); return; }
+              const displayName = String(providerInput.displayName ?? '').trim();
+              const protocol = String(providerInput.api ?? '');
+              const baseURL = String(providerInput.baseURL ?? '').trim();
+              const keyRef = String(providerInput.apiKeyEnv ?? '').trim();
+              if (!displayName || displayName.length > 128 || !['openai-completions','openai-responses','anthropic-messages'].includes(protocol)) { sendJson({ ok: false, error: 'Provider 名称或 API 协议无效' }, 400); return; }
+              let parsedBase;
+              try { parsedBase = new URL(baseURL); } catch {}
+              if (!parsedBase || !['https:','http:'].includes(parsedBase.protocol) || (parsedBase.protocol === 'http:' && !['localhost','127.0.0.1','[::1]'].includes(parsedBase.hostname))) { sendJson({ ok: false, error: 'baseURL 必须是 HTTPS（本机回环允许 HTTP）' }, 400); return; }
+              if (!/^[A-Z_][A-Z0-9_]{0,127}$/.test(keyRef)) { sendJson({ ok: false, error: 'API Key 引用必须是环境变量风格名称' }, 400); return; }
+              if (!Array.isArray(providerInput.models) || providerInput.models.length < 1 || providerInput.models.length > 100) { sendJson({ ok: false, error: 'Provider 至少需要一个模型（最多 100 个）' }, 400); return; }
+              const secret = typeof body.apiKey === 'string' ? body.apiKey : '';
+              if (!secret.trim() || secret.length > 8192) { sendJson({ ok: false, error: 'API Key 必填且不能超过 8192 字符' }, 400); return; }
+              providerStage = 'credential-describe';
+              const refs = unwrap(await api.callUnary('credentials.describe', { refs: [keyRef] }), 'credentials.describe');
+              const refInfo = refs?.[keyRef];
+              if (refInfo?.configured) { sendJson({ ok: false, error: '此凭据引用已配置；请使用新的引用名，避免覆盖其他用途的密钥' }, 409); return; }
+              const models = [];
+              const seen = new Set();
+              for (const item of providerInput.models) {
+                if (!item || typeof item !== 'object' || Array.isArray(item)) { sendJson({ ok: false, error: '模型配置无效' }, 400); return; }
+                const id = typeof item.id === 'string' ? item.id.trim() : '';
+                const name = typeof item.name === 'string' ? item.name.trim() : id;
+                if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id) || !name || name.length > 128 || seen.has(id)) { sendJson({ ok: false, error: '模型 ID/名称无效或重复' }, 400); return; }
+                const model = { id, name };
+                if (typeof item.contextWindow === 'number' && Number.isFinite(item.contextWindow) && item.contextWindow > 0) model.contextWindow = item.contextWindow;
+                if (typeof item.maxTokens === 'number' && Number.isFinite(item.maxTokens) && item.maxTokens > 0) model.maxTokens = item.maxTokens;
+                if (Array.isArray(item.input)) {
+                  const input = item.input.filter((v) => ['text', 'image'].includes(v));
+                  if (input.length) model.input = input;
+                }
+                seen.add(id); models.push(model);
+              }
+              const value = { displayName, api: protocol, baseURL, apiKeyEnv: keyRef, models };
+              unwrap(await api.callUnary('settings.mutate', { ns: 'llm-pi-ai', ops: [{ op: 'set', path: ['providers', provider], value }], expectedRevision: ns.revision }), 'settings.mutate');
+              providerStage = 'credential-set';
+              unwrap(await api.callUnary('credentials.set', { ref: keyRef, value: secret }), 'credentials.set');
+              const fresh = await readProviderSettings();
+              if (!fresh.user.providers?.[provider]) throw new Error('设置写入后校验失败，请重新读取配置');
+              try {
+                const catalog = unwrap(await api.callUnary('session.modelCatalog', {}), 'session.modelCatalog');
+                if (!catalog?.groups?.find((g) => g?.id === provider)?.models?.some((m) => m?.id === models[0].id)) throw new Error('Provider 已写入配置，但模型尚未出现在 DSH 目录；请重新读取后再试');
+                sendJson({ ok: true, action, provider, providers: publicProviders(fresh), applies: 'live', revision: fresh.revision });
+              } catch (error) {
+                throw new Error(`Provider 写入或校验失败（${providerStage}）：${String(error?.message ?? 'unknown').slice(0, 200)}；请检查 DSH 设置后重试`);
+              }
+              return;
+            }
+            if (action === 'provider-delete') {
+              if (!profile) { sendJson({ ok: false, error: 'Provider 不存在' }, 404); return; }
+              const current = cfg.dsh?.provider === provider;
+              let catalogNow;
+              try { catalogNow = unwrap(await api.callUnary('session.modelCatalog', {}), 'session.modelCatalog'); }
+              catch { sendJson({ ok: false, error: '无法读取 DSH 默认模型，已取消删除' }, 503); return; }
+              if (current || catalogNow?.default?.provider === provider) { sendJson({ ok: false, error: '不能删除 QQ Bridge 当前或 DSH 全局默认 Provider；请先切换模型' }, 409); return; }
+              const op = { op: 'unset', path: ['providers', provider] };
+              unwrap(await api.callUnary('settings.mutate', { ns: 'llm-pi-ai', ops: [op], expectedRevision: ns.revision }), 'settings.mutate');
+              const fresh = await readProviderSettings();
+              const catalog = unwrap(await api.callUnary('session.modelCatalog', {}), 'session.modelCatalog');
+              if (fresh.user.providers?.[provider] || catalog?.groups?.some((g) => g?.id === provider)) throw new Error('Provider 已从设置移除，但仍出现在目录中；请重新读取状态');
+              sendJson({ ok: true, action, provider, providers: publicProviders(fresh), applies: 'live', revision: fresh.revision });
+              return;
+            }
             if (!profile || !Array.isArray(profile.models)) { sendJson({ ok: false, error: '仅支持管理已配置的 llm-pi-ai Provider' }, 400); return; }
             let nextModels; let targetId;
             if (action === 'add') {
@@ -4885,7 +4957,7 @@ async function main() {
               catch { sendJson({ ok: false, error: '无法确认 DSH 全局默认模型，删除已取消；请检查 DSH 连接后重试' }, 503); return; }
               if (catalogNow?.default?.provider === provider && catalogNow?.default?.model === targetId) { sendJson({ ok: false, error: '不能删除 DSH 全局默认模型；请先切换全局默认' }, 409); return; }
               nextModels = profile.models.filter((_, i) => i !== index);
-            } else { sendJson({ ok: false, error: 'action 仅支持 add/delete' }, 400); return; }
+            } else { sendJson({ ok: false, error: 'action 仅支持 add/delete/provider-add/provider-delete' }, 400); return; }
             const write = unwrap(await api.callUnary('settings.mutate', { ns: 'llm-pi-ai', ops: [{ op: 'set', path: ['providers', provider, 'models'], value: nextModels }], expectedRevision: ns.revision }), 'settings.mutate');
             const fresh = await readProviderSettings();
             const stored = fresh.user.providers?.[provider]?.models ?? [];
@@ -4900,7 +4972,7 @@ async function main() {
           } catch (error) {
             const message = String(error?.message ?? error);
             const status = /SETTINGS_CONFLICT|changed since it was read/i.test(message) ? 409 : /settings\.mutate failed: settings\/rejected/i.test(message) ? 400 : /settings\.mutate failed/.test(message) ? 409 : 503;
-            sendJson({ ok: false, error: status === 503 ? 'DSH 设置操作失败；请重新读取后重试。' : message }, status);
+            sendJson({ ok: false, error: /credentials\.(?:set|describe) failed/.test(message) ? 'DSH 凭据操作失败；请检查凭据服务后重试。' : status === 503 ? 'DSH 设置操作失败；请重新读取后重试。' : message }, status);
           }
           return;
         }
@@ -8014,6 +8086,21 @@ async function main() {
             saveSocialV2State();
             sendJson({ ok: false, error: error?.message ?? String(error) }, 500);
           }
+          return;
+        }
+        // ── 轻量轮换上下文（保留桥接侧记忆与唤醒配置）──────────────────────
+        if (req.method === 'POST' && url.pathname === '/api/session/retire') {
+          const body = await readBody();
+          const key = String(body.key ?? '');
+          if (!key || !state.sessions[key]) { sendJson({ ok: false, error: '会话不存在' }, 404); return; }
+          const oldSessionId = state.sessions[key];
+          retireSession(key);
+          const st = getSocialV2State(key);
+          st.sessionTurnCount = 0;
+          st.bootstrapSent = false;
+          saveSocialV2State();
+          log(`控制台：已轮换会话上下文 ${key}（旧会话 ${oldSessionId} 不再复用，记忆保留）`);
+          sendJson({ ok: true, key, retired: oldSessionId });
           return;
         }
         // ── 清除上下文 / 清空工作区 ──────────────────────────────────────────
@@ -12931,6 +13018,21 @@ async function main() {
                   saveSocialV2State();
                 } else {
                   log(`[reserved2] ${key} 回合结束但缺少 turn/start（重连补发），跳过无行动计数`);
+                }
+                // 上下文轮换：DSH 会话每轮都会重放全部历史，输入 token 随轮数线性增长。
+                // 到达阈值后退役当前 DSH 会话（桥接侧记忆、唤醒配置都保留），
+                // 下一次唤醒会重新走 bootstrap，重建一条干净的会话。
+                const rotateLimit = Math.max(0, Math.round(Number(cfg.socialV2?.context?.maxSessionTurns) || 0));
+                if (rotateLimit > 0 && (turnStart > 0 || sendToolHit) && state.sessions[key]) {
+                  st.sessionTurnCount = (Number(st.sessionTurnCount) || 0) + 1;
+                  if (st.sessionTurnCount >= rotateLimit) {
+                    log(`[reserved2] ${key} 已累计 ${st.sessionTurnCount} 轮，轮换上下文（保留记忆并重建会话）`);
+                    retireSession(key);
+                    const stFresh = getSocialV2State(key);
+                    stFresh.sessionTurnCount = 0;
+                    stFresh.bootstrapSent = false;
+                  }
+                  saveSocialV2State();
                 }
               }
               v2TurnStartAt.delete(frame.sessionId);

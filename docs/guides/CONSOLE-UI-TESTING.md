@@ -53,7 +53,7 @@ node scripts/test-console-ui.mjs --artifacts=docs/ui-verification
 - `prefers-reduced-motion: reduce` 下关闭背景动效、页面切换动画与过渡。
 - 人格管理全流程：新建 → 点列表载入编辑（内容回填、按钮切到「保存修改」）→ 保存修改 → 改名保存（先重命名再保存）→ 删除（确认框自动接受），每步都断言列表随之更新。
 - 仿真提示词：默认可查看且只读、解锁后可编辑、保存后回到只读并提示「需重启 DSH」。
-- 模型管理：Provider/模型/思考强度均从 DSH 目录选择，模型变更更新思考档位；目录不可用时保存禁用；保存提交 `/api/dsh/model`，提示下一条消息生效与全局默认副作用；生命周期表单通过 `/api/dsh/models-admin` 在现有 Provider 添加/删除模型，禁止删除当前/全局默认/最后一个模型。
+- 模型管理：Provider/模型/思考强度均从 DSH 目录选择，模型变更更新思考档位；目录不可用时保存禁用；保存提交 `/api/dsh/model`，提示下一条消息生效与全局默认副作用；生命周期表单通过 `/api/dsh/models-admin` 逐行添加/删除模型，也可新增整个 Provider（填写协议、Base URL、密钥引用名、API Key 与逐行模型）或删除 Provider（密钥保留在 DSH 凭据库），禁止删除当前/全局默认/最后一个模型。
 - 思考强度：档位来自 DSH 公布的能力（含适配器自定义档位）、默认 max，可切换保存；另有「不指定（跟随模型）」，并断言页面明示会连带修改 DSH 全局默认。
 - 无 JavaScript 错误、未知 API 或外部网络请求。
 
@@ -80,4 +80,4 @@ node scripts/test-console-ui.mjs --original --record-baseline
 
 ### 模型新增/删除的 API 契约
 
-`GET /api/dsh/models-admin` 只读 `llm-pi-ai` namespace 中现有 Provider 的模型概要（不返回 API Key 或凭据引用）。`POST` 仅允许 `action: "add"`（字段限 `id/name/contextWindow/maxTokens/input`）或 `action: "delete"`，并通过 DSH `settings.mutate` 携带 `expectedRevision` 更新单一 Provider 的 models 数组；添加/删除后重新读取设置和 `session.modelCatalog` 确认实际状态。添加不会验证上游服务是否支持该 ID，也不创建 Provider、不写 API Key。删除会拒绝当前 QQ Bridge 模型、DSH 全局默认模型及 Provider 最后一个模型。控制台保存需要管理员访问令牌；请求携带 agent 身份会被拒绝。
+`GET /api/dsh/models-admin` 只读 `llm-pi-ai` namespace 中现有 Provider 的模型概要（不返回 API Key 或凭据引用）。`POST` 允许 `action: "add"`（字段限 `id/name/contextWindow/maxTokens/input`）、`action: "delete"`、`action: "provider-add"`（新建 Provider：协议 openai-completions/openai-responses/anthropic-messages、Base URL HTTPS 或本机回环 HTTP、密钥引用名、API Key、逐行模型）或 `action: "provider-delete"`（移除 Provider，密钥保留在 DSH 凭据库），并通过 DSH `settings.mutate` 携带 `expectedRevision` 更新单一 Provider；操作后重新读取设置和 `session.modelCatalog` 确认实际状态。添加模型不会验证上游服务是否支持该 ID；provider-add 先写 settings 再写 credentials，避免密钥孤儿。删除会拒绝当前 QQ Bridge 模型、DSH 全局默认 Provider/模型及 Provider 最后一个模型。控制台保存需要管理员访问令牌；请求携带 agent 身份会被拒绝。

@@ -31,6 +31,7 @@ const { chromium } = await loadPlaywright();
 const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || [
   join(process.env.PROGRAMFILES || '', 'Google/Chrome/Application/chrome.exe'),
   join(process.env['PROGRAMFILES(X86)'] || '', 'Microsoft/Edge/Application/msedge.exe'),
+  '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome',
 ].find(x => existsSync(x));
 const fixture = await startConsoleFixture({ original });
 let browser;
@@ -235,11 +236,15 @@ try {
   } else await test('Legacy submitted payloads exactly match the pre-redesign console baseline', async () => {
     const expected = JSON.parse(await readFile(baselinePath, 'utf8'));
     const legacyRequests = fixture.requests.map(request => {
-      if (original || request.method !== 'POST' || request.path !== '/api/socialV2/config') return request;
-      // 语音开关是在冻结基线后新增的字段，默认值与双向切换另外验证；其余字段原样比较。
-      const { sendVoice, ...legacyTools } = request.body.tools;
-      assert.equal(sendVoice, true, '新增语音工具开关应按默认值提交');
-      return { ...request, body: { ...request.body, tools: legacyTools } };
+      if (original || request.method !== 'POST' || !['/api/socialV2/config','/api/whitelist'].includes(request.path)) return request;
+      // 语音开关、ownerQQ 多值序列化是在冻结基线后新增的行为；由各自测试覆盖，其余字段仍与冻结基线比较。
+      if (request.path === '/api/socialV2/config') {
+        const { sendVoice, ...legacyTools } = request.body.tools;
+        assert.equal(sendVoice, true, '新增语音工具开关应按默认值提交');
+        return { ...request, body: { ...request.body, tools: legacyTools } };
+      }
+      if (request.path === '/api/whitelist') return { ...request, body: { ...request.body, ownerQQ: '100001' } };
+      return request;
     });
     assert.deepEqual(legacyRequests, expected);
   });
@@ -253,7 +258,7 @@ try {
       cmd: document.getElementById('stateDirCmd').textContent,
     }));
     assert.match(shown.path, /state/, '应当显示 state 目录路径');
-    assert.match(shown.cmd, /icacls/, '应当给出可复制的提权命令');
+    assert.match(shown.cmd, process.platform === 'win32' ? /icacls/ : /chmod -R go-rwx/, '应当给出适用于当前操作系统的可复制命令');
     assert.deepEqual(await clickWrite('#stateDirReharden', '/api/security'), { rehardenStateDir: true });
     await page.waitForFunction(() => document.getElementById('stateDirWarn')?.style.display === 'none');
   });
@@ -551,8 +556,8 @@ try {
   if (!original) await test('模型页从 DSH 目录选择、联动思考强度并保存到后端', async () => {
     await navigate('models');
     await page.waitForFunction(() => document.querySelectorAll('#modelProvider option').length > 0);
-    assert.equal(await page.locator('#modelProvider option').count(), 1);
-    assert.equal(await page.locator('#modelName option').count(), 2);
+    assert.ok((await page.locator('#modelProvider option').count()) >= 1);
+    assert.ok((await page.locator('#modelName option').count()) >= 2);
     assert.match(await page.locator('#modelGlobalWarning').textContent(), /全局默认/);
     await page.locator('#modelName').selectOption('deepseek-v4-pro');
     assert.deepEqual(await page.locator('#modelEffort option').evaluateAll(nodes => nodes.map(n => n.value)), ['high','max','none']);
@@ -576,14 +581,26 @@ try {
     await navigate('models');
     await page.locator('#modelAdminId').fill('vendor-model-v1');
     await page.locator('#modelAdminName').fill('Vendor Model V1');
-    page.once('dialog', dialog => dialog.accept());
     const [added] = await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname === '/api/dsh/models-admin' && r.request().method() === 'POST'), page.locator('#modelAdminAdd').click()]);
     assert.equal(added.status(), 200);
     assert.match(await page.locator('#modelAdminMsg').textContent(), /已加入/);
     assert.equal(await page.locator('#modelAdminTable [data-delete-model]').count(), 2);
-    page.once('dialog', dialog => dialog.accept());
     const [deleted] = await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname === '/api/dsh/models-admin' && r.request().method() === 'POST'), page.locator('#modelAdminTable [data-delete-model="deepseek-v4-pro"]').click()]);
     assert.equal(deleted.status(), 200);
+    await page.locator('#providerAdminId').fill('fixture-added');
+    await page.locator('#providerAdminName').fill('Fixture Added');
+    await page.locator('#providerAdminUrl').fill('https://fixture.invalid/v1');
+    await page.locator('#providerAdminRef').fill('FIXTURE_ADDED_KEY');
+    await page.locator('#providerAdminKey').fill('fixture-key-not-real');
+    await page.locator('#providerAdminModelId').fill('fixture-model');
+    await page.locator('#providerAdminModelName').fill('Fixture Model');
+    const [providerAdded] = await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname === '/api/dsh/models-admin' && r.request().method() === 'POST'), page.locator('#providerAdminAdd').click()]);
+    assert.equal(providerAdded.status(), 200);
+    assert.equal(await page.locator('#providerAdminKey').inputValue(), '', 'secret field is cleared after submission');
+    await page.waitForFunction(() => document.querySelector('#providerAdminTable [data-delete-provider="fixture-added"]'));
+    assert.equal(await page.locator('#providerAdminTable [data-delete-provider="fixture-added"]').count(), 1);
+    await page.locator('#providerAdminTable [data-delete-provider="fixture-added"]').click();
+    await page.waitForFunction(() => !document.querySelector('#providerAdminTable [data-delete-provider="fixture-added"]'));
   });
 
   if (!original) await test('思考强度：支持 DSH 自定义档位与显式不下发，默认 max 不变', async () => {

@@ -2493,6 +2493,22 @@ button:active:not(:disabled) {
       <div class="row" style="margin-top:10px"><button id="modelSave" class="primary" disabled>保存模型设置</button><button id="modelReload">重新读取</button><span class="meta" id="modelMsg" role="status"></span></div>
       <div class="meta" id="modelGlobalWarning"></div>
       <hr>
+      <h3>添加 Provider</h3>
+      <div class="meta">新建 DSH 通用 Provider。API Key 通过 DSH 凭据库写入，不回显；请使用专属密钥，并确认服务端地址可信。非回环地址必须使用 HTTPS。</div>
+      <div class="row"><label for="providerAdminId" style="flex:0 0 110px">Provider ID</label><input id="providerAdminId" maxlength="64" placeholder="my-provider（小写字母/数字/连字符）"></div>
+      <div class="row"><label for="providerAdminName" style="flex:0 0 110px">显示名称</label><input id="providerAdminName" maxlength="128"></div>
+      <div class="row"><label for="providerAdminApi" style="flex:0 0 110px">协议</label><select id="providerAdminApi"><option value="openai-completions">OpenAI Completions</option><option value="openai-responses">OpenAI Responses</option><option value="anthropic-messages">Anthropic Messages</option></select></div>
+      <div class="row"><label for="providerAdminUrl" style="flex:0 0 110px">Base URL</label><input id="providerAdminUrl" type="url" maxlength="2048" placeholder="https://api.example.com/v1"></div>
+      <div class="row"><label for="providerAdminRef" style="flex:0 0 110px">凭据引用名</label><input id="providerAdminRef" maxlength="128" placeholder="MY_PROVIDER_API_KEY"></div>
+      <div class="row"><label for="providerAdminKey" style="flex:0 0 110px">API Key</label><input id="providerAdminKey" type="password" autocomplete="new-password" maxlength="8192"></div>
+      <div class="row"><label for="providerAdminModelId" style="flex:0 0 110px">模型 ID</label><input id="providerAdminModelId" maxlength="128" placeholder="例如 gpt-4o-mini"></div>
+      <div class="row"><label for="providerAdminModelName" style="flex:0 0 110px">显示名称（可选）</label><input id="providerAdminModelName" maxlength="128" placeholder="默认与模型 ID 相同"></div>
+      <div class="row"><label for="providerAdminModelInput" style="flex:0 0 110px">输入模态</label><select id="providerAdminModelInput"><option value="text">文本</option><option value="text,image">文本 + 图片</option></select></div>
+      <div class="row"><label for="providerAdminModelsMore" style="flex:0 0 110px">更多模型</label><input id="providerAdminModelsMore" type="button" value="+ 添加一行模型" class="small"></div>
+      <div id="providerAdminModelsList"></div>
+      <div class="meta">Provider 至少需要一个模型；可点「添加一行模型」继续追加，每行填模型 ID（可选显示名称）。</div>
+      <div class="row"><button id="providerAdminAdd" class="primary">新增 Provider 并保存密钥</button><span class="meta" id="providerAdminMsg" role="status"></span></div>
+      <h3>删除 Provider</h3><div class="meta">删除配置不自动删除凭据库中的密钥，避免误删被其他引用的密钥；需要在 DSH 凭据管理中单独清理。</div><div id="providerAdminTable"></div>
       <h3>添加模型（现有 Provider）</h3>
       <div class="meta">仅添加模型路由配置，不新增 Provider 或 API Key。请确认该上游 API 已支持此模型 ID。修改即时写入 DSH 设置并刷新目录。</div>
       <div class="row"><label for="modelAdminProvider" style="flex:0 0 110px">Provider</label><select id="modelAdminProvider"></select></div>
@@ -3077,6 +3093,8 @@ function renderModelSelectors({ preserve = false } = {}) {
 let modelAdminState = null;
 function renderModelAdmin() {
   const providers = modelAdminState?.providers ?? [];
+  const deleteTable = document.getElementById('providerAdminTable');
+  if (deleteTable) deleteTable.innerHTML = providers.map((p) => `<div class="row"><code>${esc(p.id)}</code><span>${esc(p.name)}</span><button class="small" data-delete-provider="${esc(p.id)}">删除 Provider</button></div>`).join('') || '<span class="meta">暂无 Provider</span>';
   const select = document.getElementById('modelAdminProvider');
   const previous = select.value;
   select.replaceChildren(...providers.map((p) => { const o = document.createElement('option'); o.value = p.id; o.textContent = `${p.name} (${p.id})`; return o; }));
@@ -3091,6 +3109,60 @@ async function refreshModelAdmin({ quiet = false } = {}) {
   catch (error) { document.getElementById('modelAdminMsg').textContent = `读取 Provider 设置失败：${error?.message ?? error}`; }
 }
 document.getElementById('modelAdminProvider').addEventListener('change', renderModelAdmin);
+function readProviderAdminModels() {
+  const firstId = document.getElementById('providerAdminModelId').value.trim();
+  const first = { id: firstId, name: document.getElementById('providerAdminModelName').value.trim() || firstId, input: document.getElementById('providerAdminModelInput').value.split(',') };
+  const extras = [...document.querySelectorAll('#providerAdminModelsList .row')].map((row) => ({
+    id: row.querySelector('input[data-model-id]').value.trim(),
+    name: row.querySelector('input[data-model-name]').value.trim(),
+    input: row.querySelector('select[data-model-input]').value.split(','),
+  }));
+  const models = [first, ...extras];
+  if (!first.id) { const bad = models.find((m) => !m.id); if (bad) return { error: '请填写至少一个模型 ID' }; }
+  const seen = new Set();
+  for (const m of models) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(m.id)) return { error: `模型 ID「${m.id}」无效` };
+    if (seen.has(m.id)) return { error: `模型 ID「${m.id}」重复` };
+    seen.add(m.id);
+  }
+  return { models: models.map((m) => { const o = { id: m.id }; if (m.name) o.name = m.name; o.input = m.input; return o; }) };
+}
+function addProviderAdminModelRow() {
+  const wrap = document.createElement('div'); wrap.className = 'row';
+  wrap.style.display = 'flex'; wrap.style.gap = '8px';
+  const idInput = document.createElement('input'); idInput.dataset.modelId = ''; idInput.maxLength = 128; idInput.placeholder = '模型 ID';
+  const nameInput = document.createElement('input'); nameInput.dataset.modelName = ''; nameInput.maxLength = 128; nameInput.placeholder = '显示名称（可选）';
+  const sel = document.createElement('select'); sel.dataset.modelInput = '';
+  sel.innerHTML = '<option value="text">文本</option><option value="text,image">文本 + 图片</option>';
+  const del = document.createElement('button'); del.type = 'button'; del.className = 'small'; del.textContent = '移除'; del.onclick = () => { wrap.remove(); };
+  const spacer = document.createElement('span'); spacer.style.width = '36px';
+  wrap.append(spacer, idInput, nameInput, sel, del);
+  document.getElementById('providerAdminModelsList').appendChild(wrap);
+}
+document.getElementById('providerAdminModelsMore').addEventListener('click', addProviderAdminModelRow);
+document.getElementById('providerAdminAdd').addEventListener('click', async () => {
+  const msg = document.getElementById('providerAdminMsg'); const button = document.getElementById('providerAdminAdd');
+  const parsed = readProviderAdminModels();
+  if (parsed.error) { msg.textContent = parsed.error; return; }
+  const models = parsed.models;
+  const provider = document.getElementById('providerAdminId').value.trim();
+  const apiKey = document.getElementById('providerAdminKey').value;
+  const providerConfig = { displayName: document.getElementById('providerAdminName').value.trim(), api: document.getElementById('providerAdminApi').value, baseURL: document.getElementById('providerAdminUrl').value.trim(), apiKeyEnv: document.getElementById('providerAdminRef').value.trim(), models };
+  if (!provider || !apiKey) { msg.textContent = '请填写 Provider ID 和 API Key'; return; }
+  if (!confirm(`确认新增 Provider「${provider}」并将密钥写入 DSH 凭据库？`)) return;
+  button.disabled = true; msg.textContent = '正在安全保存…';
+  try { const result = await api('/api/dsh/models-admin', 'POST', { action: 'provider-add', provider, providerConfig, apiKey }); if (!result.ok) throw new Error(result.error || '新增失败'); document.getElementById('providerAdminKey').value = ''; msg.textContent = 'Provider 已新增；密钥仅写入 DSH 凭据库。'; await Promise.all([refreshModelAdmin({ quiet: true }), refreshModels({ preserveMessage: true })]); }
+  catch (error) { document.getElementById('providerAdminKey').value = ''; msg.textContent = `新增失败：${error?.message ?? error}`; }
+  finally { button.disabled = false; }
+});
+document.getElementById('providerAdminTable').addEventListener('click', async (event) => {
+  const button = event.target.closest('[data-delete-provider]'); if (!button) return;
+  const provider = button.getAttribute('data-delete-provider');
+  if (!confirm(`确认删除 Provider「${provider}」？将移除其 DSH 配置，但保留凭据库中的密钥。`)) return;
+  button.disabled = true; const msg = document.getElementById('providerAdminMsg'); msg.textContent = '正在删除…';
+  try { const result = await api('/api/dsh/models-admin', 'POST', { action: 'provider-delete', provider }); if (!result.ok) throw new Error(result.error || '删除失败'); msg.textContent = 'Provider 配置已删除，凭据未删除。'; await Promise.all([refreshModelAdmin({ quiet: true }), refreshModels({ preserveMessage: true })]); }
+  catch (error) { msg.textContent = `删除失败：${error?.message ?? error}`; button.disabled = false; }
+});
 document.getElementById('modelAdminAdd').addEventListener('click', async () => {
   const provider = document.getElementById('modelAdminProvider').value;
   const id = document.getElementById('modelAdminId').value.trim();

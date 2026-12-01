@@ -390,12 +390,26 @@ await test('malformed HTTP request targets return 400 without hanging', async (h
     assert.equal(allowed.status, 200, '/api/status 应对 agent token 放行');
     // DSH 模型生命周期管理只操作 llm-pi-ai 的模型列表，并用 revision 并发保护。
     let providerModels = [{ id: 'model-a', name: 'Model A' }, { id: 'model-b', name: 'Model B' }];
+    const providerSettings = { fixture: { displayName: 'Fixture', api: 'openai-completions', baseURL: 'https://fixture.invalid/v1', apiKeyEnv: 'SECRET_ENV_REF', models: providerModels } };
     let settingsRevision = 7;
+    let storedSecret = '';
     h.cfg.dsh.provider = 'fixture'; h.cfg.dsh.model = 'model-a';
     h.api.callUnary = async (method, params) => {
-      if (method === 'settings.describe') return { result: { ok: true, value: { namespaces: [{ ns: 'llm-pi-ai', revision: settingsRevision, user: { providers: { fixture: { displayName: 'Fixture', api: 'openai-completions', apiKeyEnv: 'SECRET_ENV_REF', models: providerModels } } } }] } } };
-      if (method === 'settings.mutate') { assert.equal(params.expectedRevision, settingsRevision); assert.deepEqual(Array.from(params.ops[0].path), ['providers','fixture','models']); providerModels = params.ops[0].value; settingsRevision++; return { result: { ok: true, value: { revision: settingsRevision } } }; }
-      if (method === 'session.modelCatalog') return { result: { ok: true, value: { default: { provider: 'elsewhere', model: 'elsewhere-model' }, groups: [{ id: 'fixture', models: providerModels.map((m) => ({ id: m.id, name: m.name })) }] } } };
+      const result = (value) => ({ result: { ok: true, value } });
+      if (method === 'settings.describe') return result({ namespaces: [{ ns: 'llm-pi-ai', revision: settingsRevision, user: { providers: providerSettings } }] });
+      if (method === 'settings.mutate') {
+        assert.equal(params.expectedRevision, settingsRevision);
+        const op = params.ops[0]; const parts = Array.from(op.path);
+        if (op.op === 'unset') { delete providerSettings[parts[1]]; settingsRevision++; return result({ revision: settingsRevision }); }
+        assert.equal(op.op, 'set');
+        if (parts.length === 3 && parts[0] === 'providers' && parts[2] === 'models') { providerSettings[parts[1]].models = op.value; providerModels = op.value; }
+        else if (parts.length === 2 && parts[0] === 'providers') providerSettings[parts[1]] = op.value;
+        settingsRevision++; return result({ revision: settingsRevision });
+      }
+      if (method === 'credentials.describe') { const key = params.refs[0]; return result({ [key]: { configured: key === 'COLLIDING_KEY' ? true : false } }); }
+      if (method === 'credentials.set') { storedSecret = params.value; return result({ saved: true }); }
+      if (method === 'credentials.unset') { storedSecret = ''; return result({ removed: true }); }
+      if (method === 'session.modelCatalog') return result({ default: { provider: 'elsewhere', model: 'elsewhere-model' }, groups: Object.entries(providerSettings).map(([id, p]) => ({ id, models: (p.models ?? []).map((m) => ({ id: m.id, name: m.name, input: m.input ?? null })) })) });
       throw new Error(`unexpected DSH RPC: ${method}`);
     };
     const listModels = JSON.parse((await call('/api/dsh/models-admin', 'GET', adminOnly)).body);
@@ -416,6 +430,18 @@ await test('malformed HTTP request targets return 400 without hanging', async (h
     assert.equal(lastDelete.status, 409, 'last provider model cannot be deleted');
     const badField = await call('/api/dsh/models-admin', 'POST', adminOnly, { action: 'add', provider: 'fixture', model: { id: 'bad', name: 'Bad', apiKey: 'nope' } });
     assert.equal(badField.status, 400, 'arbitrary fields and secrets rejected');
+    h.calls.cancelled.length = 0;
+    const providerAdd = await call('/api/dsh/models-admin', 'POST', adminOnly, { action: 'provider-add', provider: 'new-route', apiKey: 'fixture-secret-should-not-leak', providerConfig: { displayName: 'New Route', api: 'openai-completions', baseURL: 'https://fixture.invalid/v1', apiKeyEnv: 'NEW_ROUTE_KEY', models: [{ id: 'model-x', name: 'Model X' }] } });
+    assert.equal(providerAdd.status, 200, `Provider create should succeed: ${providerAdd.body}; RPC calls: ${JSON.stringify(h.calls.cancelled)}`);
+    assert.equal(storedSecret, 'fixture-secret-should-not-leak');
+    assert.equal(providerAdd.body.includes(storedSecret), false, 'API Key must never be echoed');
+    const collision = await call('/api/dsh/models-admin', 'POST', adminOnly, { action: 'provider-add', provider: 'other-route', apiKey: 'different-secret', providerConfig: { displayName: 'Other Route', api: 'openai-completions', baseURL: 'https://fixture.invalid/v1', apiKeyEnv: 'COLLIDING_KEY', models: [{ id: 'model-y', name: 'Model Y' }] } });
+    assert.equal(collision.status, 409, 'already configured credential ref must not be overwritten');
+    const blockDeleteDefault = await call('/api/dsh/models-admin', 'POST', adminOnly, { action: 'provider-delete', provider: 'fixture' });
+    assert.equal(blockDeleteDefault.status, 409, 'default/current provider cannot be deleted');
+    const newProviderDelete = await call('/api/dsh/models-admin', 'POST', adminOnly, { action: 'provider-delete', provider: 'new-route' });
+    assert.equal(newProviderDelete.status, 200, `Provider delete should succeed: ${newProviderDelete.body}`);
+    assert.equal(storedSecret, 'fixture-secret-should-not-leak', 'deleting provider config must preserve credentials');
     // 同一批管理端点，管理员（仅控制台令牌）应可正常访问
     h.api.callUnary = async (method) => {
       assert.equal(method, 'session.modelCatalog');
