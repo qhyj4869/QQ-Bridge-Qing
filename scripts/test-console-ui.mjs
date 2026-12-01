@@ -61,6 +61,18 @@ try {
   page.on('dialog', dialog => dialog.accept());
   await page.goto(fixture.url);
   await page.waitForFunction(() => document.getElementById('v2AgentPreset')?.value === 'qq-chat-v2' && document.getElementById('wlGroups')?.value.includes('123456789'));
+  await test('控制台更新提示在版本确认后消失，凭据引用名默认填写', async () => {
+    assert.equal(await page.locator('#providerAdminRef').inputValue(), 'MY_PROVIDER_API_KEY');
+    // 模拟“上次见到的构建号比服务器旧”：页面再拉 /api/status 时必须提示刷新。
+    await page.evaluate(() => localStorage.setItem('consoleBuildSeen', 'old-build'));
+    await page.reload();
+    await page.waitForFunction(() => document.getElementById('v2AgentPreset')?.value === 'qq-chat-v2');
+    await page.waitForFunction(() => document.getElementById('consoleStaleTip')?.style.display === 'flex');
+    // 点刷新后应记住当前构建号，重新加载不再提示。
+    await page.locator('#consoleStaleReload').click();
+    await page.waitForFunction(() => localStorage.getItem('consoleBuildSeen') === 'fixture-build-1');
+    await page.waitForFunction(() => document.getElementById('consoleStaleTip')?.style.display === 'none');
+  });
 
   async function navigate(view) {
     if (original) return;
