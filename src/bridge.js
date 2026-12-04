@@ -59,7 +59,9 @@ import {
   buildStickerContext,
   buildStickerStrategyHint,
   applyStickerNote,
-  markStickerUsed
+  markStickerUsed,
+  sanitizeLocalStickerFile,
+  normalizeStickerEntry
 } from './sticker-lib.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -76,6 +78,8 @@ const SOCIAL_V2_FILE = path.join(STATE_DIR, 'social-v2.json');
 // 单独一个文件：它属于操作者配置，不能随 social-v2.json 的会话状态一起被重置清掉。
 const INITIAL_PROMPTS_FILE = path.join(STATE_DIR, 'initial-prompts.json');
 const STICKER_FILE = path.join(STATE_DIR, 'stickers.json');
+// 本地表情缓存目录：网关不支持 add_custom_face 时（LLBot 8.x/9.x），收藏的表情只能存在本地。
+const STICKER_CACHE_DIR = path.join(STATE_DIR, 'sticker-cache');
 const FEEDBACK_FILE = path.join(STATE_DIR, 'feedback.json');
 const TOOL_LOG_FILE = path.join(STATE_DIR, 'tool-calls.jsonl');
 const TOKEN_USAGE_FILE = path.join(STATE_DIR, 'token-usage.jsonl');
@@ -1649,6 +1653,81 @@ async function main() {
     return body;
   }
 
+  // ── 网关兼容：LLBot 系网关没有 `fetch_custom_face_detail` ─────────────────────
+  // LLBot 8.x/9.x 只实现 `fetch_custom_face`，返回的是**纯 URL 数组**（没有 emoji_id/desc/md5）。
+  // 没有 id 就没法合并。这里用「URL 的主机+路径+稳定查询参数」派生一个稳定的 32 位 id：同一张收藏表情
+  // 每次同步都得到同一个 id（rkey 这类会轮换的下载凭据不参与），AI 用 qq_sticker_note 记下的本地认知
+  // 不会因为日志重同步而丢失；不同表情也一定是不同的 id。
+  // 同一张图在不同时刻的下载链接只有 rkey/term 这类**凭据**参数会轮换，fileid/appid/spec
+  // 才是稳定的；id 必须只由稳定部分派生，否则同一张图每次同步都换 id，AI 记的
+  // desc/localNote 会全部对不上（merge 后表现为「表情全变成新的」）。
+  const STICKER_URL_VOLATILE_PARAMS = new Set(['rkey', 'term', 'skey', 'pskey', 'is_origin']);
+
+  function stickerEntriesFromUrls(urls) {
+    const out = [];
+    for (const raw of Array.isArray(urls) ? urls : []) {
+      const url = String(raw ?? '').trim();
+      if (!/^https?:\/\//i.test(url)) continue;
+      try {
+        const parsed = new URL(url);
+        // 注意不能用「主机+路径」：multimedia.nt.qq.com.cn 的路径永远是 /download，
+        // 所有表情会算成同一个 id、互相覆盖。
+        const stable = [...parsed.searchParams.entries()]
+          .filter(([name]) => !STICKER_URL_VOLATILE_PARAMS.has(String(name).toLowerCase()))
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([name, value]) => `${name}=${value}`)
+          .join('&');
+        const id = crypto.createHash('md5')
+          .update(`${parsed.host.toLowerCase()}${parsed.pathname}${stable ? `?${stable}` : ''}`, 'utf8')
+          .digest('hex');
+        out.push({ id, url });
+      } catch { /* 非法 URL 跳过，不因一条坏数据放弃整批 */ }
+    }
+    return out;
+  }
+
+  // ── 本地表情缓存（网关不支持 add_custom_face 时的兜底）──────────────────────
+  // 只写 state/sticker-cache/<md5>.<ext>；文件名白名单在 sticker-lib.js 的
+  // sanitizeLocalStickerFile() 里校验，读回来时再校验一次 —— 库文件被篡改也读不到任意路径。
+  const STICKER_CACHE_EXTS = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
+
+  function stickerLocalFilePath(value) {
+    const name = sanitizeLocalStickerFile(value);
+    return name ? path.join(STICKER_CACHE_DIR, name) : '';
+  }
+
+  // 返回落盘的文件名（失败返回空串，由调用方决定是报错还是继续用 URL）。
+  function saveStickerLocalFile(buffer, mimeType) {
+    const ext = STICKER_CACHE_EXTS[String(mimeType || '').toLowerCase()];
+    if (!ext || !buffer?.length) return '';
+    const name = `${crypto.createHash('md5').update(buffer).digest('hex')}.${ext}`;
+    const target = path.join(STICKER_CACHE_DIR, name);
+    try {
+      fs.mkdirSync(STICKER_CACHE_DIR, { recursive: true, mode: 0o700 });
+      if (!fs.existsSync(target)) fs.writeFileSync(target, buffer, { mode: 0o600 });
+      return name;
+    } catch (error) {
+      log(`[sticker] 本地表情缓存写入失败: ${error?.message ?? error}`);
+      return '';
+    }
+  }
+
+  // 取表情图片字节：本地缓存优先（不依赖已失效的 CDN 地址），其次才走受限下载。
+  async function readStickerImage(entry) {
+    const localPath = stickerLocalFilePath(entry?.localFile);
+    if (localPath) {
+      try {
+        const buffer = await fs.promises.readFile(localPath);
+        if (buffer?.length) return buffer;
+      } catch (error) {
+        log(`[sticker] 本地表情文件读取失败 ${entry?.localFile}: ${error?.message ?? error}`);
+      }
+    }
+    if (!entry?.url) return null;
+    const fetched = await safeFetchBuffer(entry.url, MAX_MEDIA_BYTES, { allowPorts: MEDIA_FETCH_ALLOW_PORTS });
+    return fetched.buffer;
+  }
+
   // force=true 时忽略 TTL 强制刷新；失败时返回 null（调用方决定是否使用缓存）。
   async function syncStickerLibrary(force = false) {
     if (cfg.socialV2?.sticker?.enabled === false) return null;
@@ -1662,6 +1741,7 @@ async function main() {
       const count = Math.min(500, Math.max(1, Number(cfg.socialV2?.sticker?.maxListCount) || 100));
       let response;
       let via = 'ws';
+      let fetched = null;
       try {
         response = await bot.request('fetch_custom_face_detail', { count });
         if (!response || response.status !== 'ok' || response.retcode !== 0) {
@@ -1670,14 +1750,27 @@ async function main() {
       } catch (wsError) {
         // WS 失败 ⇒ 立刻用 HTTP 再问一次同一个 action（语义相同，token 可能不同但同一账号）。
         log(`[sticker] WS 同步不可用（${wsError?.message ?? wsError}），改走 OneBot HTTP 兜底`);
-        response = await onebotHttpAction('fetch_custom_face_detail', { count });
-        via = 'http';
+        try {
+          response = await onebotHttpAction('fetch_custom_face_detail', { count });
+          via = 'http';
+        } catch (detailError) {
+          // detail 版在部分网关（LLBot 8.x/9.x）根本不存在 ⇒ 退回 URL 列表兼容模式。
+          log(`[sticker] detail 接口不可用（${detailError?.message ?? detailError}），改走 fetch_custom_face 兼容模式`);
+          const urlRes = await onebotHttpAction('fetch_custom_face', {});
+          if (!Array.isArray(urlRes.data)) {
+            throw new Error('fetch_custom_face 返回 data 不是数组，已放弃同步');
+          }
+          fetched = stickerEntriesFromUrls(urlRes.data);
+          via = 'http-url-list';
+        }
       }
-      // 只有拿到合法数组才允许合并；data 缺失/异常时不能拿空数组清空本地 QQ 表情库。
-      if (!Array.isArray(response.data)) {
-        throw new Error('fetch_custom_face_detail 返回 data 不是数组，已放弃同步');
+      if (!fetched) {
+        // 只有拿到合法数组才允许合并；data 缺失/异常时不能拿空数组清空本地 QQ 表情库。
+        if (!Array.isArray(response.data)) {
+          throw new Error('fetch_custom_face_detail 返回 data 不是数组，已放弃同步');
+        }
+        fetched = response.data;
       }
-      const fetched = response.data;
       stickerEntries = mergeStickerLibrary(stickerEntries, fetched, { complete: fetched.length < count });
       stickerSyncedAt = Date.now();
       saveStickerStoreSafe();
@@ -2138,8 +2231,9 @@ async function main() {
     const synced = await syncStickerLibrary(true);
     const entry = findSticker(synced?.entries ?? stickerEntries, stickerRef);
     if (!entry) throw new Error(`找不到表情 ${stickerRef}，请先用 qq_list_stickers 获取有效 id`);
-    const url = entry.url;
-    if (!url) throw new Error(`表情 ${entry.id} 没有可发送的图片地址`);
+    if (!stickerLocalFilePath(entry?.localFile) && !entry?.url) {
+      throw new Error(`表情 ${entry.id} 没有可发送的图片地址`);
+    }
     const [kind, id] = key.split(':');
     const segments = [];
     const replyToMessageId = options.replyToMessageId;
@@ -2156,12 +2250,15 @@ async function main() {
       if (!/^\d+$/.test(at)) throw new Error('atUserId 必须是正整数 QQ 号，且不能为 all');
       segments.push({ type: 'at', data: { qq: at } });
     }
-    // 在桥接内完成带 DNS 固定、逐跳校验和大小限制的下载；不能把 URL 交给网关重新抓取。
+    // 在桥接内完成取图（本机缓存优先；URL 走带 DNS 固定、逐跳校验和大小限制的下载）；
+    // 不能把 URL 交给网关重新抓取。
     let image;
     try {
-      image = await safeFetchBuffer(url, MAX_MEDIA_BYTES, { allowPorts: MEDIA_FETCH_ALLOW_PORTS });
+      const buffer = await readStickerImage(entry);
+      if (!buffer?.length) throw new Error('没有可用的图片数据');
+      image = { buffer };
     } catch (error) {
-      throw new Error(`表情 ${entry.id} 的图片下载失败（QQ CDN 网络异常或地址已失效）：${error?.message ?? error}`);
+      throw new Error(`表情 ${entry.id} 的图片获取失败（本地缓存缺失且 QQ CDN 网络异常或地址已失效）：${error?.message ?? error}`);
     }
     segments.push({ type: 'image', data: { file: 'base64://' + image.buffer.toString('base64') } });
     const action = kind === 'private' ? 'send_private_msg' : 'send_group_msg';
@@ -2260,29 +2357,64 @@ async function main() {
     if (!mediaList.length) throw new Error('这条消息没有可收藏的图片/表情');
     const media = mediaList[0];
     let file = '';
+    let bytes = null;
     if (media?.kind === 'image') {
       // 优先取图片字节转 base64，避免 SnowLuma 直接下载聊天图片 URL 失败（带签名/防盗链）。
       // 严禁把消息里的原始 media.url / media.file 直接交给 OneBot 去下载：那会绕过 SSRF/本地文件防护。
       const img = await fetchOneBotImage(media);
       if (img?.buffer) {
-        file = 'base64://' + img.buffer.toString('base64');
+        bytes = img.buffer;
+        file = 'base64://' + bytes.toString('base64');
       } else {
         throw new Error('无法安全获取该图片字节，已拒绝收藏');
       }
     } else if (media?.kind === 'face') {
       const face = await fetchFaceMedia(media);
-      if (face?.buffer) file = 'base64://' + face.buffer.toString('base64');
+      if (face?.buffer) {
+        bytes = face.buffer;
+        file = 'base64://' + bytes.toString('base64');
+      }
     }
     if (!file) throw new Error('无法获取该表情的图片源');
     assertSendAllowed();
-    const addRes = await bot.request('add_custom_face', { file });
-    if (!addRes || addRes.status !== 'ok' || addRes.retcode !== 0) {
-      throw new Error(`add_custom_face 失败: ${addRes?.wording || addRes?.retcode || 'unknown'}`);
+    const maxRemarkChars = Math.max(1, Number(cfg.socialV2?.sticker?.collect?.maxRemarkChars) || 20);
+    const cleanRemark = String(remark ?? '').trim().slice(0, maxRemarkChars);
+    let addRes = null;
+    let addError = '';
+    try {
+      addRes = await bot.request('add_custom_face', { file });
+      if (!addRes || addRes.status !== 'ok' || addRes.retcode !== 0) {
+        addError = String(addRes?.wording || addRes?.message || addRes?.retcode || 'unknown');
+      }
+    } catch (error) {
+      addError = String(error?.message ?? error);
+    }
+    if (addError) {
+      // 网关不支持 add_custom_face（LLBot 8.x/9.x 实测 404「API 不存在」）时，
+      // 收藏改落本地缓存：表情库照样能长大，qq_send_sticker 也能直接用（读取时优先本地文件）。
+      // 不这么做的话，这套网关下 qq_collect_sticker 永远是「必然报错」的死工具。
+      log(`[sticker] add_custom_face 不可用（${addError}），改存本地缓存`);
+      const mimeType = mimeFromBuffer(bytes) || 'image/gif';
+      const localFile = saveStickerLocalFile(bytes, mimeType);
+      if (!localFile) {
+        throw new Error(`add_custom_face 失败且本地缓存写入失败: ${addError}`);
+      }
+      const id = crypto.createHash('md5').update(bytes).digest('hex');
+      const entry = normalizeStickerEntry({
+        id,
+        resId: id,
+        url: '',
+        localFile,
+        md5: id.toUpperCase(),
+        desc: cleanRemark,
+        source: 'manual'
+      });
+      stickerEntries = [...stickerEntries.filter((e) => e.id !== id), entry];
+      saveStickerStoreSafe();
+      return { emojiId: id, entry: stickerForScope(entry, key), remark: cleanRemark, local: true, note: '网关不支持 QQ 收藏，已存入本地表情缓存' };
     }
     const emojiId = String(addRes.data?.emoji_id || '');
     if (!emojiId) throw new Error('add_custom_face 未返回 emoji_id');
-    const maxRemarkChars = Math.max(1, Number(cfg.socialV2?.sticker?.collect?.maxRemarkChars) || 20);
-    const cleanRemark = String(remark ?? '').trim().slice(0, maxRemarkChars);
     if (cleanRemark) {
       assertSendAllowed();
       const modRes = await bot.request('modify_custom_face', { emoji_id: emojiId, desc: cleanRemark });
@@ -6451,14 +6583,16 @@ async function main() {
           if (req.headers['x-agent-token'] && !v2ToolEnabled('getStickerImage')) { sendJson({ ok: false, error: '工具未启用：qq_get_sticker_image' }, 403); return; }
           try {
             const entry = stickerForScope(await getStickerImageData(stickerId), key);
-            const fetched = await safeFetchBuffer(entry.url, MAX_MEDIA_BYTES, { allowPorts: MEDIA_FETCH_ALLOW_PORTS });
-            const dims = getImageDimensions(fetched.buffer);
+            // 本地缓存优先（网关不支持 QQ 收藏时，表情只存在 state/sticker-cache 里）。
+            const buffer = await readStickerImage(entry);
+            if (!buffer?.length) throw new Error('该表情没有可用的图片数据');
+            const dims = getImageDimensions(buffer);
             if (dims && dims.width * dims.height > MAX_MEDIA_PIXELS) {
               sendJson({ ok: false, error: `表情图片像素超限（${dims.width}x${dims.height}），已拒绝` }, 400);
               return;
             }
-            const mimeType = mimeFromBuffer(fetched.buffer) || mimeFromUrl(entry.url);
-            const prep = await toModelMedia(fetched.buffer, mimeType, `收藏表情 ${entry.id}`);
+            const mimeType = mimeFromBuffer(buffer) || mimeFromUrl(entry.url);
+            const prep = await toModelMedia(buffer, mimeType, `收藏表情 ${entry.id}`);
             if (!prep.ok) {
               sendJson({ ok: false, error: `表情图片无法提供给模型：${prep.error}` }, 413);
               return;

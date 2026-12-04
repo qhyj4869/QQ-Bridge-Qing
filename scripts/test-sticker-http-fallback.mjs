@@ -108,5 +108,109 @@ await test('HTTP 返回的不是数组时不合并（防拿坏数据清空表情
   } finally { await h.close(); }
 });
 
+await test('detail 接口 404 时退回 fetch_custom_face（URL 数组兼容模式）', async () => {
+  // LLBot 8.x/9.x 没有 fetch_custom_face_detail，只实现 fetch_custom_face 且返回纯 URL 数组。
+  // 不兼容这一层时表情库永远同步不到东西（实测网关就是这么回的）。
+  const urls = ['https://gchat.qpic.cn/gchatpic_new/0/0-0-ABC123/0?term=2', 'http://example.invalid/emoji/xyz.gif'];
+  const h = await bridgeHarness({
+    globals: {
+      SnowLumaWebSocketClient: WsDownBot,
+      fetch: async (url) => {
+        const target = String(url);
+        if (target.includes('/fetch_custom_face_detail')) {
+          return { ok: true, status: 200, json: async () => ({ status: 'failed', retcode: 404, message: 'fetch_custom_face_detail API 不存在' }) };
+        }
+        if (target.includes('/fetch_custom_face')) {
+          return { ok: true, status: 200, json: async () => ({ status: 'ok', retcode: 0, data: urls }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ status: 'ok', retcode: 0, data: {} }) };
+      }
+    }
+  });
+  try {
+    h.setMode('reserved2');
+    const synced = await h.syncStickerLibrary(true);
+    assert.ok(synced, '兼容模式应当同步成功');
+    assert.equal(synced.via, 'http-url-list');
+    assert.equal(synced.entries.length, 2);
+    assert.equal(synced.entries[0].url, urls[0]);
+    assert.match(synced.entries[0].id, /^[0-9a-f]{32}$/, '无 emoji_id 时应由 URL 派生稳定 id');
+    // 同一 URL 再同步一次必须得到同一个 id（否则本地笔记每次同步都会丢）
+    const again = await h.syncStickerLibrary(true);
+    assert.equal(again.entries[0].id, synced.entries[0].id);
+  } finally { await h.close(); }
+});
+
+await test('兼容模式只保留 http(s) URL（其余发送必然失败）', async () => {
+  // 兼容模式的输入是网关直接给的 URL 数组，不保证都是 http(s)；
+  // 非 http(s) 的条目必须过滤掉，否则 qq_send_sticker 拿 safeFetchBuffer 必然失败。
+  const h = await bridgeHarness({
+    globals: {
+      SnowLumaWebSocketClient: WsDownBot,
+      fetch: async (url) => {
+        const target = String(url);
+        if (target.includes('/fetch_custom_face_detail')) {
+          return { ok: true, status: 200, json: async () => ({ status: 'failed', retcode: 404 }) };
+        }
+        if (target.includes('/fetch_custom_face')) {
+          return { ok: true, status: 200, json: async () => ({ status: 'ok', retcode: 0, data: ['file:///tmp/a.gif', 'not-a-url', 'https://ok.invalid/a.gif'] }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ status: 'ok', retcode: 0, data: {} }) };
+      }
+    }
+  });
+  try {
+    h.setMode('reserved2');
+    const synced = await h.syncStickerLibrary(true);
+    assert.equal(synced.entries.length, 1, '只保留 http(s) URL');
+    assert.equal(synced.entries[0].url, 'https://ok.invalid/a.gif');
+  } finally { await h.close(); }
+});
+
+await test('兼容模式返回非数组时不合并', async () => {
+  const h = await bridgeHarness({
+    globals: {
+      SnowLumaWebSocketClient: WsDownBot,
+      fetch: async (url) => {
+        const target = String(url);
+        if (target.includes('/fetch_custom_face')) {
+          return { ok: true, status: 200, json: async () => ({ status: 'ok', retcode: 0, data: null }) };
+        }
+        throw new Error('detail should not be reachable here');
+      }
+    }
+  });
+  try {
+    h.setMode('reserved2');
+    const synced = await h.syncStickerLibrary(true);
+    assert.equal(synced, null);
+  } finally { await h.close(); }
+});
+
+await test('兼容模式派生 id：同一主机路径下的不同表情不会撞成同一条', async () => {
+  const h = await bridgeHarness();
+  try {
+    const urls = [
+      'https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=AAA&spec=0&rkey=one',
+      'https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=BBB&spec=0&rkey=one'
+    ];
+    const entries = h.stickerEntriesFromUrls(urls);
+    assert.equal(entries.length, 2);
+    assert.notEqual(entries[0].id, entries[1].id, '不同 fileid 必须是不同 id');
+    assert.equal(entries[0].url, urls[0], 'url 原样保留（rkey 是下载凭据，仍要用它下载）');
+    assert.equal(entries[1].url, urls[1], 'url 原样保留');
+  } finally { await h.close(); }
+});
+
+await test('兼容模式派生 id：rkey 轮换后同一张图仍是同一个 id', async () => {
+  const h = await bridgeHarness();
+  try {
+    const first = h.stickerEntriesFromUrls(['https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=AAA&spec=0&rkey=one|null']);
+    const second = h.stickerEntriesFromUrls(['https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=AAA&spec=0&rkey=two|abc']);
+    assert.equal(first[0].id, second[0].id, 'rkey 不参与派生，id 必须稳定');
+    assert.match(first[0].id, /^[0-9a-f]{32}$/);
+  } finally { await h.close(); }
+});
+
 console.log(`\n${failures ? 'FAILED' : 'ALL PASS'}  tests=${tests} failures=${failures}`);
 if (failures) process.exit(1);

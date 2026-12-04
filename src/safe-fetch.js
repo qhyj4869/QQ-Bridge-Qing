@@ -148,7 +148,10 @@ export async function resolveSafeAddresses(hostname) {
   }
   let addresses;
   try {
-    addresses = await withTimeout(dnsLookup(h, { all: true, verbatim: true }), 5000, `DNS 解析 ${h}`);
+    // 超时取 12s 而不是 5s：实测部分主机（如 multimedia.nt.qq.com.cn / gxh.vip.qq.com）
+    // 在系统 DNS 缓存过期后首次解析要 5~10s，5s 上限会把「慢但正常」的解析误判成失败，
+    // 表现为表情包/图片「时好时坏、重试 3 次全挂」。仍小于请求总超时 20s。
+    addresses = await withTimeout(dnsLookup(h, { all: true, verbatim: true }), 12000, `DNS 解析 ${h}`);
   } catch (error) {
     throw new Error(`域名解析失败：${error?.message ?? error}`);
   }

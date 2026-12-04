@@ -47,6 +47,22 @@ export function sanitizeStickerText(value, max = 200) {
   return truncateText(cleaned, limit);
 }
 
+/**
+ * 本地表情缓存文件名的白名单校验。
+ *
+ * 为什么需要：部分网关（LLBot 8.x/9.x）没有 `add_custom_face`，收藏只能落在本地，
+ * 于是条目上会多一个 `localFile` 字段指向 `state/sticker-cache/` 里的图片。
+ * 这个字段会从 stickers.json 读回来、再拼进 `path.join()` —— 如果允许 `../`，
+ * 一次被篡改的库文件就能让桥接读取（并以 base64 形式发到 QQ）任意本地文件。
+ * 所以只接受「32 位 hex + 已知图片扩展名」，其余一律清空（fail-closed）。
+ */
+const LOCAL_STICKER_FILE_RE = /^[0-9a-f]{32}\.(?:png|jpg|jpeg|gif|webp)$/;
+
+export function sanitizeLocalStickerFile(value) {
+  const name = String(value ?? '').trim().toLowerCase();
+  return LOCAL_STICKER_FILE_RE.test(name) ? name : '';
+}
+
 export function normalizeStickerEntry(raw) {
   const entry = raw && typeof raw === 'object' ? raw : {};
   const id = String(entry.id || entry.emoji_id || entry.resId || '').trim();
@@ -58,6 +74,8 @@ export function normalizeStickerEntry(raw) {
     id,
     resId: String(entry.resId || entry.emoji_id || id).trim(),
     url: String(entry.url || '').trim(),
+    // 本地缓存文件名（无则空）；只有 32 位 hex + 图片扩展名才认。
+    localFile: sanitizeLocalStickerFile(entry.localFile),
     md5: String(entry.md5 || '').trim().toUpperCase(),
     desc: sanitizeStickerText(entry.desc, 200),
     localNote: sanitizeStickerText(entry.localNote, 200),

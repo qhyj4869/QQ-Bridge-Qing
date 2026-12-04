@@ -177,6 +177,8 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     getSocialV2State, appendSocialV2Message, recordSentMessagesV2,
     buildWakePromptV2, buildWakeSnapshotV2, sendWakePromptV2, socialV2,
     syncStickerLibrary, listStickersForV2, getStickerImageData,
+    collectStickerV2, readStickerImage, stickerEntriesFromUrls,
+    stickerCacheDir: () => STICKER_CACHE_DIR,
     refreshMode, sessionEvents, modeAllowed, trackTurnEvent, replayPendingWakeReasonsV2,
     normalizeOwnerQQ, normalizeOwnerQQs, isOwnerQQIn, isOwnerPrivateKey,
     collectors, reverse, setupSleepTimerV2,
