@@ -23,10 +23,29 @@ import { NodeApiClient, unwrap, createTurnCollector, discoverDshLaunchToken } fr
 import { discoverDshBaseUrl } from './dsh-endpoint.js';
 import { mdToPlain, splitForQQ, truncateText, truncateTextTail } from './md-to-plain.js';
 import { SENSITIVE_RE } from './sensitive.js';
+// 模型偶尔把消息数组序列化成 JSON 字符串，且数组元素是 {text:'...'} 这类内容块对象
+// （而非纯文本）。旧写法 String(对象) 会得到字面量 "[object Object]"，然后被原样
+// 发进 QQ、记进 recentMessages（见 state/social-v2.json 的历史污染记录）。
+// 统一提取文本，对象兜底 JSON.stringify，绝不再产出 "[object Object]"。
+function msgTextOf(v) {
+  if (typeof v === 'string') return v;
+  if (v && typeof v === 'object') {
+    const t = v.text ?? v.message ?? v.content;
+    if (typeof t === 'string') return t;
+    try { return JSON.stringify(v); } catch { return String(v); }
+  }
+  return String(v ?? '');
+}
 import { looksLikeUnfinished } from './v2-wait.js';
 import { compactModelMessage, describeAge, sanitizeUntrustedText } from './qq-model-view.js';
 import { safeFetchBuffer, looksLikeImageBuffer } from './safe-fetch.js';
 import { normalizeImageForModel } from './media-normalize.js';
+import {
+  VIDEO_DEFAULTS,
+  sniffVideo,
+  mimeFromVideoUrl,
+  normalizeVideoForModel
+} from './video-normalize.js';
 import { AUDIO_EXTS, cleanupTemp, describeAudio, formatBytes, formatDuration, inspectAudio, listAudioFiles, parseTargetKey, processAudioVolume, resolveAudioProcessing, resolveAudioSource, safeJoinLibrary } from './send-voice-lib.js';
 import { discoverSnowLumaConnection, persistSnowLumaEndpoint, persistToken } from './snowluma-conn.js';
 import { hardenDir, manualDirCommand } from './state-acl.mjs';
@@ -944,6 +963,7 @@ function loadConfig() {
         maxListCount: 100,         // qq_list_stickers 单次最大返回数
         includeInPrompt: true,     // 是否在 qq_get_prompt / 唤醒提示里附带表情摘要与策略
         promptMaxStickers: 8,      // 提示里最多列出的常用表情数
+        nativeEmoji: true,         // 按 QQ 原生「表情」样式发送（picSubType=1 + summary），false 退回普通图片
         collect: {
           enabled: true,           // AI 收藏他人表情总开关
           maxPerMinute: 2,         // 每分钟最多收藏次数
@@ -1052,6 +1072,7 @@ function loadConfig() {
     maxListCount: 100,
     includeInPrompt: true,
     promptMaxStickers: 8,
+    nativeEmoji: true,
     collect: {
       enabled: true,
       maxPerMinute: 2,
@@ -1069,7 +1090,7 @@ function loadConfig() {
     }
   };
 
-  // socialV2.media：图片/表情的数量与体积上限。旧配置没有这一段，必须深度合并出默认值，
+  // socialV2.media：图片/表情/视频的数量与体积上限。旧配置没有这一段，必须深度合并出默认值，
   // 否则 `{...defaults, ...file.socialV2}` 里缺失的 media 会取到 undefined（等于无上限判断）。
   cfg.socialV2.media = {
     maxBytes: 8 * 1024 * 1024,
@@ -1077,6 +1098,15 @@ function loadConfig() {
     maxCount: 5,
     ...((cfg.socialV2?.media && typeof cfg.socialV2.media === 'object' && !Array.isArray(cfg.socialV2.media)) ? cfg.socialV2.media : {})
   };
+  // 视频单独一段：抓取上限/抽帧张数/格宽与图片并不同，而且必须**深层**合并
+  // （上面那次浅合并只覆盖整个 media.video 对象，缺的键仍是 undefined）。
+  {
+    const rawVideo = cfg.socialV2.media.video;
+    cfg.socialV2.media.video = {
+      ...VIDEO_DEFAULTS,
+      ...((rawVideo && typeof rawVideo === 'object' && !Array.isArray(rawVideo)) ? rawVideo : {})
+    };
+  }
 
   // socialV2.initialPromptMaxChars：会话「初始提示词」的字数上限。config.json 是用户可编辑的，
   // 手工写进字符串/负数/超大值时要收敛到安全区间，否则要么保存接口永远报"过长"，要么等于没上限。
@@ -1447,7 +1477,7 @@ function sanitizeMediaSummary(value, max = 60) {
   return s ? truncateText(s, max) : '';
 }
 
-// 从 OneBot 消息段中提取图片/表情元数据（不下载字节，仅记录定位信息）。
+// 从 OneBot 消息段中提取图片/表情/视频元数据（不下载字节，仅记录定位信息）。
 // 供一代自动内联、二代按需工具、控制台/日志使用。
 //
 // 字段必须尽量保留：SnowLuma 收到的 QQ 表情包（收藏/市场表情）是 **image 段 +
@@ -1475,6 +1505,19 @@ function extractMediaFromSegments(segments) {
         subType: (d.sub_type ?? d.subType) != null ? String(d.sub_type ?? d.subType) : '',
         summary: sanitizeMediaSummary(d.summary),
         ...emojiFields
+      });
+    } else if (seg.type === 'video') {
+      // 视频段（SnowLuma VideoSegment 只有 file/url/thumb；部分网关额外带 seconds/width/height/file_size）。
+      // 这里只记录定位信息，真正取画面在 fetchOneBotVideo → 抽帧拼图（见 video-normalize.js）。
+      media.push({
+        kind: 'video',
+        file: String(d.file ?? ''),
+        url: String(d.url ?? ''),
+        thumb: String(d.thumb ?? d.cover ?? ''),
+        seconds: (d.seconds ?? d.duration) != null ? String(d.seconds ?? d.duration) : '',
+        width: d.width != null ? String(d.width) : '',
+        height: d.height != null ? String(d.height) : '',
+        fileSize: (d.file_size ?? d.fileSize ?? d.size) != null ? String(d.file_size ?? d.fileSize ?? d.size) : ''
       });
     } else if (seg.type === 'mface') {
       // 市场表情（mface）：没有 image 段可用，emoji_id/url 是唯一来源。
@@ -2260,7 +2303,18 @@ async function main() {
     } catch (error) {
       throw new Error(`表情 ${entry.id} 的图片获取失败（本地缓存缺失且 QQ CDN 网络异常或地址已失效）：${error?.message ?? error}`);
     }
-    segments.push({ type: 'image', data: { file: 'base64://' + image.buffer.toString('base64') } });
+    // 表情要按 QQ 原生「表情」样式发：image 段加 subType=1 + summary，接收端会渲染成
+    // 表情包（点开才是图片），而不是普通图片气泡。GIF 用 [动画表情]，静态图用 [表情]。
+    // 网关不认 subType 时会忽略该字段、退回普通图片，不影响发送本身。
+    const nativeEmoji = cfg.socialV2?.sticker?.nativeEmoji !== false;
+    const isGif = image.buffer.length >= 3 && image.buffer[0] === 0x47 && image.buffer[1] === 0x49 && image.buffer[2] === 0x46;
+    segments.push({
+      type: 'image',
+      data: {
+        file: 'base64://' + image.buffer.toString('base64'),
+        ...(nativeEmoji ? { subType: 1, summary: isGif ? '[动画表情]' : '[表情]' } : {})
+      }
+    });
     const action = kind === 'private' ? 'send_private_msg' : 'send_group_msg';
     const params = kind === 'private' ? { user_id: Number(id), message: segments } : { group_id: Number(id), message: segments };
     const httpUrl = String(cfg.snowluma?.httpUrl || 'http://127.0.0.1:3000').replace(/\/+$/, '');
@@ -4066,7 +4120,8 @@ async function main() {
       if (consoleToken && !tokenMatches) {
         if (req.method === 'GET' && url.pathname === '/') {
           res.writeHead(401, { 'content-type': 'text/html; charset=utf-8', ...SECURITY_HEADERS });
-          res.end('<!doctype html><meta charset="utf-8"><title>需要令牌</title><script>const t=prompt(\'请输入控制台访问令牌\');if(t)location.href=\'/?token=\'+encodeURIComponent(t);</script>');
+          // 401 页面：刷新是一次导航请求，带不了 x-console-token 头；先尝试 localStorage 里保存过的令牌，失败（URL 上带 token 仍 401）再弹窗并清掉过期令牌，避免每次刷新都要重输。
+          res.end(`<!doctype html><meta charset="utf-8"><title>需要令牌</title><script>(function(){var sp=new URLSearchParams(location.search);if(!sp.has('token')){var saved=null;try{saved=localStorage.getItem('consoleToken')}catch(e){}if(saved){location.replace('/?token='+encodeURIComponent(saved));return}}else{try{localStorage.removeItem('consoleToken')}catch(e){}}var t=prompt('请输入控制台访问令牌');if(t)location.href='/?token='+encodeURIComponent(t)})();<\/script>`);
         } else {
           sendJson({ ok: false, error: '未授权：请提供控制台访问令牌' }, 401);
         }
@@ -4256,6 +4311,43 @@ async function main() {
             snowluma: snowlumaHealthSnapshot(),
             activity: readActivityTail(100)
           });
+          return;
+        }
+        // ── QQ 空间自动发表（DSH 插件 qzone-autopost）的控制台页 ──
+        // 插件把面板接口挂在 DSH 的 webServer 上（127.0.0.1:5000/api/qzone-autopost/*）。
+        // 桥接和 DSH 同机，这里只做受控转发：不落盘、不缓存，原样透传状态码与 JSON。
+        if (url.pathname === '/api/qzone/state' || (req.method === 'POST' && (url.pathname === '/api/qzone/config' || url.pathname === '/api/qzone/plan' || url.pathname === '/api/qzone/run'))) {
+          const upstreamBase = process.env.QZONE_PANEL_UPSTREAM || 'http://127.0.0.1:5000/api/qzone-autopost';
+          const action = url.pathname.slice('/api/qzone/'.length);
+          let payload;
+          if (req.method === 'POST') {
+            try {
+              payload = await readBody();
+            } catch (error) {
+              sendJson({ ok: false, error: `请求体读取失败：${error?.message ?? error}` }, error?.statusCode ?? 400, { safeError: true });
+              return;
+            }
+          }
+          let upstream;
+          try {
+            upstream = await fetch(`${upstreamBase}/${action}`, {
+              method: req.method,
+              headers: payload === undefined ? {} : { 'content-type': 'application/json' },
+              body: payload === undefined ? undefined : JSON.stringify(payload),
+              signal: AbortSignal.timeout(action === 'run' ? 180_000 : 30_000)
+            });
+          } catch (error) {
+            sendJson({ ok: false, error: `连不上 DSH 面板（${upstreamBase}）：${error?.message ?? error}` }, 502, { safeError: true });
+            return;
+          }
+          const text = await upstream.text();
+          let json;
+          try {
+            json = JSON.parse(text);
+          } catch {
+            json = { ok: false, error: `DSH 面板返回了非 JSON（HTTP ${upstream.status}）：${String(text).slice(0, 200)}` };
+          }
+          sendJson(json, upstream.status, { safeError: true });
           return;
         }
         if (req.method === 'GET' && url.pathname === '/api/plugins') {
@@ -6205,7 +6297,7 @@ async function main() {
             if (trimmed.startsWith('[')) {
               try {
                 const parsed = JSON.parse(trimmed);
-                if (Array.isArray(parsed)) rawMessages = parsed.map(String);
+                if (Array.isArray(parsed)) rawMessages = parsed.map(msgTextOf);
               } catch {}
             } else if (trimmed.startsWith('"')) {
               // 兼容模型把单条消息序列化成 JSON 字符串的情况，例如 "\"你好\"" → "你好"。
@@ -6217,7 +6309,7 @@ async function main() {
             }
           }
           const messages = Array.isArray(rawMessages)
-            ? rawMessages.map((m) => String(m ?? '').trim()).filter(Boolean)
+            ? rawMessages.map((m) => msgTextOf(m).trim()).filter(Boolean)
             : (typeof rawMessages === 'string' ? [String(rawMessages).trim()].filter(Boolean) : []);
           const replyToMessageId = body.replyToMessageId;
           if (replyToMessageId !== undefined && replyToMessageId !== null && String(replyToMessageId).trim() !== '') {
@@ -6329,7 +6421,7 @@ async function main() {
             if (trimmed.startsWith('[')) {
               try {
                 const parsed = JSON.parse(trimmed);
-                if (Array.isArray(parsed)) rawMessages = parsed.map(String);
+                if (Array.isArray(parsed)) rawMessages = parsed.map(msgTextOf);
               } catch {}
             } else if (trimmed.startsWith('"')) {
               // 兼容模型把单条消息序列化成 JSON 字符串的情况，例如 "\"你好\"" → "你好"。
@@ -6342,7 +6434,7 @@ async function main() {
           }
           const isRawString = typeof rawMessages === 'string';
           const messages = Array.isArray(rawMessages)
-            ? rawMessages.map((m) => String(m ?? '').trim()).filter(Boolean)
+            ? rawMessages.map((m) => msgTextOf(m).trim()).filter(Boolean)
             : (isRawString ? [String(rawMessages).trim()].filter(Boolean) : []);
           const replyToMessageId = body.replyToMessageId;
           const atUserId = body.atUserId ?? null;
@@ -8097,15 +8189,15 @@ async function main() {
           }
           const media = findMessageMedia(key, messageId);
           if (!media.length) {
-            sendJson({ ok: true, messageId, media: [], images: [], note: '该消息没有可读取的图片/表情元数据' });
+            sendJson({ ok: true, messageId, media: [], images: [], note: '该消息没有可读取的图片/表情/视频元数据' });
             return;
           }
           try {
             const images = await fetchMediaData(media);
             sendJson({ ok: true, messageId, media, images });
           } catch (error) {
-            log(`图片查询失败 ${key} ${messageId}: ${error?.message ?? error}`);
-            sendJson({ ok: false, error: `图片查询失败：${error?.message ?? error}` }, 500);
+            log(`媒体查询失败 ${key} ${messageId}: ${error?.message ?? error}`);
+            sendJson({ ok: false, error: `媒体查询失败：${error?.message ?? error}` }, 500);
           }
           return;
         }
@@ -8845,6 +8937,12 @@ async function main() {
     return Number.isFinite(n) && n > 0 ? Math.min(64_000_000, Math.max(1_000_000, Math.round(n))) : 64_000_000;
   })(); // 单张图片像素上限，防止“图片炸弹”解码拖垮 DSH
   const MAX_MEDIA_STORE_PER_KEY = 500; // 每个会话最多缓存多少条消息的媒体元数据，防止无限增长
+  // 视频抓取上限单独收敛：视频比图片大一个量级，默认 32MiB（config: socialV2.media.video.maxBytes）。
+  const MAX_VIDEO_BYTES = (() => {
+    const v = cfg.socialV2?.media?.video ?? {};
+    const n = Number(v.maxBytes);
+    return Number.isFinite(n) && n > 0 ? Math.min(64 * 1024 * 1024, Math.max(1 * 1024 * 1024, Math.round(n))) : 32 * 1024 * 1024;
+  })();
 
   // ── 喂给模型的那一份：体积与动图形态归一化 ────────────────────────────────
   //
@@ -8870,6 +8968,22 @@ async function main() {
       gifTile: m.gifTile,
       timeoutMs: m.normalizeTimeoutMs,
       ffmpegPath: process.env.FFMPEG_PATH || cfg.socialV2?.voice?.ffmpegPath || null
+    };
+  })();
+
+  // 视频抽帧的上限/开关：与图片分开配置（socialV2.media.video）。
+  // 默认值见 video-normalize.js 的 VIDEO_DEFAULTS；关闭时视频只剩一句 [视频]。
+  const videoMediaLimits = (() => {
+    const v = cfg.socialV2?.media?.video ?? {};
+    return {
+      enabled: v.enabled !== false && cfg.socialV2?.media?.normalize !== false,
+      maxFrames: v.maxFrames,
+      tile: v.tile,
+      maxModelBytes: v.maxModelBytes ?? cfg.socialV2?.media?.maxModelBytes,
+      timeoutMs: v.timeoutMs ?? cfg.socialV2?.media?.normalizeTimeoutMs,
+      maxScanSeconds: v.maxScanSeconds,
+      ffmpegPath: process.env.FFMPEG_PATH || v.ffmpegPath || cfg.socialV2?.voice?.ffmpegPath || null,
+      ffprobePath: process.env.FFPROBE_PATH || v.ffprobePath || null
     };
   })();
 
@@ -9025,6 +9139,102 @@ async function main() {
     return null;
   }
 
+  /** 校验一段视频字节：容器可识别、大小（调用方已限）。不通过返回 null。 */
+  function acceptVideoBuffer(buf, label = '视频') {
+    if (!buf || !buf.length) return null;
+    if (buf.length > MAX_VIDEO_BYTES) {
+      log(`${label}超限，已跳过（${Math.round(buf.length / 1024 / 1024)}MB）`);
+      return null;
+    }
+    const sniffed = sniffVideo(buf);
+    if (!sniffed) {
+      log(`${label}不是可识别的视频容器（mp4/mov/webm/mkv/flv/avi），已跳过`);
+      return null;
+    }
+    return { buffer: buf, mimeType: sniffed.mimeType };
+  }
+
+  /**
+   * 抓一段入站视频的原始字节。视频没有 get_image 这类同步接口，按可靠性排序：
+   *   ① media.file 本身就是 snowluma 缓存目录内的绝对路径（个别实现会这样给）；
+   *   ② 网关 url / 视频 cdn url：bot.downloadFile 落盘（SnowLuma SDK 的下载口）；
+   *   ③ 同一批 url 自己直抓（QQ CDN 是公网签名地址，safeFetchBuffer 已做 SSRF/端口白名单）。
+   * 失败返回 { error } 而不是 null：调用方要把原因写进给模型的提示里。
+   */
+  async function fetchOneBotVideo(media) {
+    const failures = [];
+    const urls = [];
+    const pushUrl = (raw) => {
+      const s = String(raw ?? '').trim();
+      if (!/^https?:\/\//i.test(s) || urls.includes(s)) return;
+      urls.push(s);
+    };
+    pushUrl(media.url);
+    pushUrl(media.file);
+    const localCandidate = String(media.file ?? '').trim();
+    if (localCandidate && path.isAbsolute(localCandidate) && fs.existsSync(localCandidate) && isSafeLocalMediaPath(localCandidate)) {
+      try {
+        const stat = fs.statSync(localCandidate);
+        if (stat.size > 0 && stat.size <= MAX_VIDEO_BYTES) {
+          const accepted = acceptVideoBuffer(fs.readFileSync(localCandidate), '本地视频');
+          if (accepted) return accepted;
+        }
+      } catch (error) {
+        failures.push(`本地视频: ${error?.message ?? error}`);
+      }
+    }
+    for (const url of urls) {
+      if (typeof bot.downloadFile === 'function') {
+        try {
+          const info = await bot.downloadFile({ url, name: media.file || undefined }, { timeoutMs: 60000 });
+          const savedPath = info?.file ? String(info.file) : '';
+          if (savedPath && fs.existsSync(savedPath) && isSafeLocalMediaPath(savedPath)) {
+            const stat = fs.statSync(savedPath);
+            if (stat.size > 0 && stat.size <= MAX_VIDEO_BYTES) {
+              const accepted = acceptVideoBuffer(fs.readFileSync(savedPath), 'downloadFile 返回的视频');
+              if (accepted) return accepted;
+            }
+          }
+        } catch (error) {
+          failures.push(`downloadFile: ${error?.message ?? error}`);
+        }
+      }
+      try {
+        const fetched = await safeFetchBuffer(url, MAX_VIDEO_BYTES, { allowPorts: MEDIA_FETCH_ALLOW_PORTS });
+        const accepted = acceptVideoBuffer(fetched.buffer, '视频 URL ');
+        if (accepted) return { ...accepted, mimeType: accepted.mimeType || mimeFromVideoUrl(url) };
+      } catch (error) {
+        failures.push(`${url}: ${error?.message ?? error}`);
+      }
+    }
+    if (failures.length) log(`[media] 视频获取失败（${failures.length} 次尝试）：${failures.slice(0, 3).join(' | ')}`);
+    return { error: failures.length ? String(failures[0]).slice(0, 200) : '没有可用的下载地址' };
+  }
+
+  /** 视频封面（thumb）：抽帧失败时退化成一张静态封面，聊胜于无。 */
+  async function fetchVideoThumb(media) {
+    const raw = String(media.thumb ?? '').trim();
+    if (!/^https?:\/\//i.test(raw)) return null;
+    try {
+      const fetched = await safeFetchBuffer(raw, MAX_MEDIA_BYTES, { allowPorts: MEDIA_FETCH_ALLOW_PORTS });
+      return acceptImageBuffer(fetched.buffer, '视频封面');
+    } catch (error) {
+      log(`[media] 视频封面抓取失败：${error?.message ?? error}`);
+      return null;
+    }
+  }
+
+  /** 把一段视频整理成网格图（喂模型的那一份，与动图拼图同构）。 */
+  async function toModelVideo(buffer, mimeType, label = '视频') {
+    const out = await normalizeVideoForModel(buffer, { ...videoMediaLimits, mimeType, label });
+    if (!out.ok) {
+      log(`[media] ${label} 不提供画面：${out.error}`);
+      return out;
+    }
+    if (out.note) log(`[media] ${label}: ${out.note}`);
+    return out;
+  }
+
   async function fetchFaceMedia(media) {
     const faceId = Number(media.faceId);
     // 系统小表情（face 段）：只有数字 id 才有对应实体；拿不到时至少保留 summary 文案。
@@ -9058,7 +9268,7 @@ async function main() {
     for (const media of Array.isArray(mediaList) ? mediaList : []) {
       index += 1;
       if (index > MAX_MEDIA_COUNT) {
-        parts.push({ type: 'text', text: `[图片/表情 ${index}（超过单条上限 ${MAX_MEDIA_COUNT}，已跳过）]` });
+        parts.push({ type: 'text', text: `[媒体 ${index}（超过单条上限 ${MAX_MEDIA_COUNT}，已跳过）]` });
         continue;
       }
       if (!media || typeof media !== 'object') continue;
@@ -9079,6 +9289,41 @@ async function main() {
           parts.push({ type: 'text', text: `[表情${index}（${prep.error}）]` });
         } else {
           parts.push({ type: 'text', text: face.text || `[表情#${media.faceId}]` });
+        }
+      } else if (media.kind === 'video') {
+        // 关闭抽帧时连字节都不该下载（32MiB/条），直接给一句可读说明。
+        if (videoMediaLimits.enabled === false) {
+          parts.push({ type: 'text', text: `[视频${index}（抽帧已关闭，未下载）]` });
+          continue;
+        }
+        // 视频：抽帧拼图；失败再退封面。两种退化都要把原因写清楚，别让模型对着「（获取失败）」瞎猜。
+        const label = `[视频${index}]`;
+        const source = await fetchOneBotVideo(media);
+        const prep = source?.buffer ? await toModelVideo(source.buffer, source.mimeType, label) : null;
+        if (prep?.ok) {
+          if (totalBytes + prep.buffer.length > MAX_MEDIA_BYTES) {
+            parts.push({ type: 'text', text: `${label}（媒体总大小超限，已跳过）` });
+            continue;
+          }
+          totalBytes += prep.buffer.length;
+          parts.push({ type: 'text', text: label });
+          if (prep.note) parts.push({ type: 'text', text: `（${prep.note}）` });
+          parts.push({ type: 'image', mediaType: prep.mimeType, data: prep.buffer.toString('base64'), name: `qq-video-${index}.jpg` });
+          continue;
+        }
+        const reason = source?.buffer ? (prep?.error || '抽帧失败') : (source?.error || '获取失败');
+        const thumb = await fetchVideoThumb(media);
+        const thumbPrep = thumb?.buffer ? await toModelMedia(thumb.buffer, thumb.mimeType, `${label} 封面`) : null;
+        if (thumbPrep?.ok) {
+          if (totalBytes + thumbPrep.buffer.length > MAX_MEDIA_BYTES) {
+            parts.push({ type: 'text', text: `${label}（视频拿不到画面：${reason}；封面又超出媒体总大小上限）` });
+            continue;
+          }
+          totalBytes += thumbPrep.buffer.length;
+          parts.push({ type: 'text', text: `${label}（视频抽帧失败：${reason}；只提供封面图）` });
+          parts.push({ type: 'image', mediaType: thumbPrep.mimeType, data: thumbPrep.buffer.toString('base64'), name: `qq-video-cover-${index}.jpg` });
+        } else {
+          parts.push({ type: 'text', text: `${label}（视频拿不到画面：${reason}）` });
         }
       } else {
         const img = await fetchOneBotImage(media);
@@ -9112,7 +9357,7 @@ async function main() {
     for (const media of Array.isArray(mediaList) ? mediaList : []) {
       index += 1;
       if (index > MAX_MEDIA_COUNT) {
-        out.push({ index, kind: media?.kind === 'face' ? 'face' : (media?.kind === 'sticker' ? 'sticker' : 'image'), text: `（超过单条上限 ${MAX_MEDIA_COUNT}，已跳过）` });
+        out.push({ index, kind: media?.kind === 'face' ? 'face' : (media?.kind === 'sticker' ? 'sticker' : (media?.kind === 'video' ? 'video' : 'image')), text: `（超过单条上限 ${MAX_MEDIA_COUNT}，已跳过）` });
         continue;
       }
       if (!media || typeof media !== 'object') continue;
@@ -9137,6 +9382,42 @@ async function main() {
           out.push({ index, kind: 'face', faceId: media.faceId ? String(media.faceId) : undefined, text: `（获取失败：${prep.error}）` });
         } else {
           out.push({ index, kind: 'face', faceId: media.faceId ? String(media.faceId) : undefined, text: face.text || `[表情#${media.faceId}]` });
+        }
+      } else if (media.kind === 'video') {
+        const base = {
+          index,
+          kind: 'video',
+          ...(media.file ? { file: String(media.file) } : {}),
+          ...(media.url ? { url: String(media.url) } : {}),
+          ...(media.thumb ? { thumb: String(media.thumb) } : {}),
+          ...(media.seconds ? { seconds: String(media.seconds) } : {}),
+          ...(media.width ? { width: String(media.width) } : {}),
+          ...(media.height ? { height: String(media.height) } : {}),
+          ...(media.fileSize ? { fileSize: String(media.fileSize) } : {})
+        };
+        if (videoMediaLimits.enabled === false) {
+          out.push({ ...base, text: '视频抽帧已关闭（socialV2.media.video.enabled=false），未下载' });
+          continue;
+        }
+        const source = await fetchOneBotVideo(media);
+        const prep = source?.buffer ? await toModelVideo(source.buffer, source.mimeType, `视频${index}`) : null;
+        if (prep?.ok) {
+          if (totalBytes + prep.buffer.length > MAX_MEDIA_BYTES) {
+            out.push({ ...base, text: '（媒体总大小超限，已跳过）' });
+            continue;
+          }
+          totalBytes += prep.buffer.length;
+          out.push({ ...base, mimeType: prep.mimeType, data: prep.buffer.toString('base64'), text: prep.note ? `（${prep.note}）` : '' });
+          continue;
+        }
+        const reason = source?.buffer ? (prep?.error || '抽帧失败') : (source?.error || '获取失败');
+        const thumb = await fetchVideoThumb(media);
+        const thumbPrep = thumb?.buffer ? await toModelMedia(thumb.buffer, thumb.mimeType, `视频${index} 封面`) : null;
+        if (thumbPrep?.ok && totalBytes + thumbPrep.buffer.length <= MAX_MEDIA_BYTES) {
+          totalBytes += thumbPrep.buffer.length;
+          out.push({ ...base, mimeType: thumbPrep.mimeType, data: thumbPrep.buffer.toString('base64'), text: `（视频抽帧失败：${reason}；只提供封面图）` });
+        } else {
+          out.push({ ...base, text: `（视频拿不到画面：${reason}）` });
         }
       } else {
         const img = await fetchOneBotImage(media);
@@ -9176,10 +9457,17 @@ async function main() {
 
   function mediaHintFor(key, messageRef, mediaList) {
     if (!Array.isArray(mediaList) || mediaList.length === 0 || !messageRef) return '';
+    const list = mediaList.filter((m) => m && typeof m === 'object');
+    const videoCount = list.filter((m) => m.kind === 'video').length;
+    const imageCount = list.length - videoCount;
+    const what = videoCount > 0
+      ? `${imageCount > 0 ? `${imageCount} 个图片/表情、` : ''}${videoCount} 个视频（视频会抽帧拼成网格图再给你看）`
+      : `${imageCount} 个图片/表情`;
+    const title = videoCount > 0 ? '【图片/表情/视频】' : '【图片/表情】';
     if (currentMode === 'reserved2') {
-      return `\n【图片/表情】本条消息包含 ${mediaList.length} 个图片/表情（消息ID=${messageRef}）。如需要查看/识别，请调用 mcp__snowluma__qq_get_message_images，参数 key="${key}", messageId="${messageRef}"。`;
+      return `\n${title}本条消息包含 ${what}（消息ID=${messageRef}）。如需要查看/识别，请调用 mcp__snowluma__qq_get_message_images，参数 key="${key}", messageId="${messageRef}"。`;
     }
-    return `\n【图片/表情】本条消息包含 ${mediaList.length} 个图片/表情（消息ID=${messageRef}）。`;
+    return `\n${title}本条消息包含 ${what}（消息ID=${messageRef}）。`;
   }
 
   function findMessageMedia(key, ref) {
@@ -10549,7 +10837,7 @@ async function main() {
     if (!IMAGE_UNSUPPORTED_RE.test(errText)) return accepted;
     imageUnsupportedModels.add(currentModelKey());
     log(`模型不支持图片输入，已降级为纯文本重投 (${label})：${err.message ?? err.code ?? ''}`);
-    const note = `\n\n[本条消息附带的 ${imageParts.length} 张图片未随附：当前模型不支持图片输入，无法查看图片内容]`;
+    const note = `\n\n[本条消息附带的 ${imageParts.length} 张图片/视频网格未随附：当前模型不支持图片输入，无法查看画面内容]`;
     accepted = await promptWithBusyRetry({ sessionId, mode: 'queue', content: [{ type: 'text', text: text + note }, ...textParts] }, label);
     return accepted;
   }
@@ -11365,7 +11653,8 @@ async function main() {
     // 与「部分表情 20 秒超时」的根因）；丢了 summary，模型只看到「[图片1]」而不是「[表情:给你糖吃]」；
     // kind 被拍平还会让 mface（市场表情）被当成普通图片。
     const safeMedia = Array.isArray(media) ? media.map((m) => {
-      const kind = m?.kind === 'face' ? 'face' : (m?.kind === 'sticker' ? 'sticker' : 'image');
+      const rawKind = m?.kind;
+      const kind = rawKind === 'face' ? 'face' : (rawKind === 'sticker' ? 'sticker' : (rawKind === 'video' ? 'video' : 'image'));
       const item = { kind };
       if (m?.file) item.file = String(m.file);
       if (m?.url) item.url = String(m.url);
@@ -11373,8 +11662,20 @@ async function main() {
       if (m?.emojiId) item.emojiId = String(m.emojiId);
       if (m?.summary) item.summary = sanitizeMediaSummary(m.summary);
       if (m?.subType) item.subType = String(m.subType);
+      // 视频的定位信息（缺了 thumb 就没法在抽帧失败时退封面）：
+      if (kind === 'video') {
+        if (m?.thumb) item.thumb = String(m.thumb);
+        if (m?.seconds) item.seconds = String(m.seconds);
+        if (m?.width) item.width = String(m.width);
+        if (m?.height) item.height = String(m.height);
+        if (m?.fileSize) item.fileSize = String(m.fileSize);
+      }
       return item;
-    }).filter((m) => (m.kind === 'face' ? !!m.faceId : !!(m.file || m.url || m.emojiId))) : [];
+    }).filter((m) => {
+      if (m.kind === 'face') return !!m.faceId;
+      if (m.kind === 'video') return !!(m.file || m.url || m.thumb);
+      return !!(m.file || m.url || m.emojiId);
+    }) : [];
     const safeForwardIds = (Array.isArray(forwardIds) ? forwardIds : []).map(sanitizeForwardId).filter(Boolean);
     if (safeForwardIds.length) {
       let set = seenForwardIds.get(key);
@@ -13497,6 +13798,7 @@ async function main() {
     accessToken: cfg.snowluma.accessToken || undefined,
     reconnect: true
   });
+  plugins.setBot(bot);
 
   bot.onPrivateMessage(async (event) => {
     // 统一按字符串比较：网关可能把 id 序列化成 number/string 混用，

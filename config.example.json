@@ -250,6 +250,7 @@
       "maxListCount": 100,
       "includeInPrompt": true,
       "promptMaxStickers": 8,
+      "nativeEmoji": true,
       "collect": {
         "enabled": true,
         "maxPerMinute": 2,
@@ -300,7 +301,16 @@
       "maxLongEdge": 1280,
       "gifFrames": 6,
       "gifTile": 240,
-      "normalizeTimeoutMs": 25000
+      "normalizeTimeoutMs": 25000,
+      "video": {
+        "enabled": true,
+        "maxFrames": 6,
+        "tile": 320,
+        "maxBytes": 33554432,
+        "maxModelBytes": 1048576,
+        "maxScanSeconds": 300,
+        "timeoutMs": 45000
+      }
     }
   },
   "webSearch": {

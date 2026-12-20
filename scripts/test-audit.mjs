@@ -91,7 +91,7 @@ const tests = [
   'test-snowluma-upstream-health.mjs',
   // 已有离线安全/协议测试也纳入持续回归，避免仅在手工运行时发现退化。
   'test-agent-preset-patches.mjs', 'test-tool-restrict-guard.mjs', 'test-tool-surface.mjs',
-  'test-media-normalize.mjs', 'test-stickers.mjs', 'test-forward.mjs',
+  'test-media-normalize.mjs', 'test-video-normalize.mjs', 'test-stickers.mjs', 'test-forward.mjs',
   'test-v2-wait.mjs', 'test-time-awareness.mjs', 'test-wait-backlog.mjs',
   '../src/core/session-router.test.mjs',
 ];

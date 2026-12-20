@@ -15,9 +15,58 @@ import { createHash, createHmac, randomUUID } from 'node:crypto';
 import YAML from 'js-yaml';
 import { AbstractApiClient } from '@deepseek-ai/dsh-host-apiproxy/client';
 
+/**
+ * 从正在运行的 `dsh web` 进程反查它的 DSH_HOME。
+ *
+ * 为什么需要这一步：本机实测（2026-12）DSH 由 systemd 以
+ * `Environment=DSH_HOME=/data/dsh/data` 启动，而 `~/.dsh` 下那份
+ * `.credentials.yaml` 是**另一套**密钥（10 月建的旧 home）。
+ * 桥接若只读 `~/.dsh`，就会用错的密钥签名 Cookie，DSH 一律回 401——
+ * 日志里只看到 `transport failure for /api/settings/describe: HTTP 401`，
+ * 极难定位到「读错了 DSH home」。
+ *
+ * 只认「cmdline 里像 dsh web」且 home 下确实有 `.credentials.yaml` 的进程，
+ * 避免把随便一个进程的环境变量当成答案。非 Linux（没有 /proc）时直接放弃。
+ * @returns 反查到的 DSH home；查不到返回 ''。
+ */
+function dshHomeFromRunningProcess() {
+  let pids;
+  try {
+    pids = fs.readdirSync('/proc').filter((name) => /^\d+$/.test(name));
+  } catch {
+    return '';
+  }
+  for (const pid of pids) {
+    let cmdline = '';
+    let environ = '';
+    try {
+      cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+      // 只处理像 `dsh --profile web ...` / `dsh web` 的进程。
+      if (!/dsh/.test(cmdline) || !/(^|\0)(web|--profile\0web)(\0|$)/.test(cmdline)) continue;
+      environ = fs.readFileSync(`/proc/${pid}/environ`, 'utf8');
+    } catch {
+      continue;
+    }
+    const match = environ.match(/(?:^|\0)DSH_HOME=([^\0]+)/);
+    const home = match?.[1]?.trim();
+    if (!home) continue;
+    try {
+      if (fs.statSync(path.join(home, '.credentials.yaml')).isFile()) return home;
+    } catch {
+      // home 目录存在但没凭据文件：继续找下一个候选。
+    }
+  }
+  return '';
+}
+
+/** 缓存反查结果：/proc 扫描不便宜，且同一进程生命周期内不会变。 */
+let discoveredDshHome;
+
 /** DSH home：凭据文件与（历史）启动日志都在这里。 */
 export function resolveDshHome() {
-  return process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+  if (process.env.DSH_HOME) return process.env.DSH_HOME;
+  if (discoveredDshHome === undefined) discoveredDshHome = dshHomeFromRunningProcess();
+  return discoveredDshHome || path.join(os.homedir(), '.dsh');
 }
 
 /**

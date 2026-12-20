@@ -1783,6 +1783,7 @@ button:active:not(:disabled) {
       <button data-view="operations" class="nav-item"><span class="nav-icon" aria-hidden="true">⌘</span>调试与运维</button>
       <button data-view="models" class="nav-item"><span class="nav-icon" aria-hidden="true">◉</span>模型管理</button>
       <button data-view="plugins" class="nav-item"><span class="nav-icon" aria-hidden="true">⌗</span>插件</button>
+      <button data-view="qzone" class="nav-item"><span class="nav-icon" aria-hidden="true">◎</span>QQ空间</button>
       <button data-view="reference" class="nav-item"><span class="nav-icon" aria-hidden="true">ⓘ</span>工具参考</button>
     </nav>
     <div class="sidebar-bottom"><span class="local-dot"></span>本地控制台<small>QQ ↔ DeepSeek Harness</small></div>
@@ -2439,6 +2440,69 @@ button:active:not(:disabled) {
       <div class="meta">命令在入站闸门最前面匹配，命中后<b>不会</b>进入 AI 链路（不消耗 token）。标记「仅主人」的命令被其他群友触发时会被静默忽略。</div>
       <div id="pluginsCommands" class="tool-log-table"><span class="meta">加载中…</span></div>
     </section>
+<section id="section-qzone" data-page="qzone" class="card span-all">
+      <h2 data-note="自动发表">QQ空间说说</h2>
+      <div class="meta">插件 <code>qzone-autopost</code> 跑在 DSH 里（数据目录 <code>/data/dsh/data/qzone-autopost</code>）：每天在设定时段里随机挑几个时间点，文案由模型现写，配图从表情包库挑一张或按文案关键词上网搜。改完点「保存」，到点它会自己发。本页经桥接转发到 DSH 的面板接口，同机、不落盘。</div>
+      <div class="row" style="margin-top:10px">
+        <button id="qzoneRefreshBtn">刷新状态</button>
+        <span id="qzoneStatusLine" class="meta">正在读取…</span>
+      </div>
+      <div style="margin-top:12px;display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px">
+        <label style="display:flex;flex-direction:column;gap:6px">自动发表
+          <select id="qzoneEnabled"><option value="on">开着</option><option value="off">关着</option></select>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:6px">每天条数
+          <input id="qzoneDailyMax" type="number" min="1" max="12" step="1">
+        </label>
+        <label style="display:flex;flex-direction:column;gap:6px">时段开始（点）
+          <input id="qzoneStartHour" type="number" min="0" max="23" step="1">
+        </label>
+        <label style="display:flex;flex-direction:column;gap:6px">时段结束（点）
+          <input id="qzoneEndHour" type="number" min="0" max="23" step="1">
+        </label>
+        <label style="display:flex;flex-direction:column;gap:6px">两条至少间隔（分钟）
+          <input id="qzoneGap" type="number" min="10" max="720" step="5">
+        </label>
+        <label style="display:flex;flex-direction:column;gap:6px">可见范围
+          <select id="qzoneVisibility">
+            <option value="public">所有人</option>
+            <option value="friends">好友</option>
+            <option value="private">仅自己</option>
+          </select>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:6px">配图方式
+          <select id="qzoneImageMode">
+            <option value="auto">随机（表情包/网图）</option>
+            <option value="sticker">只用表情包</option>
+            <option value="web">只用网图</option>
+            <option value="none">不配图</option>
+          </select>
+        </label>
+        <label style="display:flex;flex-direction:column;gap:6px">配图概率（0~1）
+          <input id="qzoneImageProb" type="number" min="0" max="1" step="0.05">
+        </label>
+        <label style="display:flex;flex-direction:column;gap:6px">文案模型 provider
+          <input id="qzoneProvider" type="text" placeholder="ken">
+        </label>
+        <label style="display:flex;flex-direction:column;gap:6px">模型 id
+          <input id="qzoneModel" type="text" placeholder="deepseek-v4.1-flash">
+        </label>
+      </div>
+      <label>人设 / 口吻（可空）</label>
+      <textarea id="qzonePersona" placeholder="例如：大学生，说话随意，偶尔自嘲，不写小作文。"></textarea>
+      <label>常聊主题（一行一个，可空）</label>
+      <textarea id="qzoneTopics" placeholder="复习 / 外卖 / 宿舍"></textarea>
+      <div class="row" style="margin-top:10px">
+        <button id="qzoneSaveBtn">保存设置</button>
+        <button id="qzonePlanBtn">重排今天</button>
+        <button id="qzoneRunBtn">立刻发一条</button>
+        <span id="qzoneMsg" class="meta"></span>
+      </div>
+      <h2 style="margin-top:18px">今天</h2>
+      <div class="row"><span id="qzoneToday" class="meta">—</span></div>
+      <h2 style="margin-top:18px">最近记录</h2>
+      <div id="qzoneLog" class="tool-log-table"><span class="meta">加载中…</span></div>
+    </section>
 <section id="section-reference" data-page="reference" class="card span-all">
       <h2>DSH 侧 MCP 工具</h2>
       <div class="meta">由 qq-bridge 的 MCP server 提供给 DSH agent；修改后需重启 DSH 才会刷新工具 schema。</div>
@@ -2455,7 +2519,7 @@ button:active:not(:disabled) {
         <tr><td>qq_slang_submit</td><td>AI 提交陌生词/黑话给管理员筛选</td></tr>
       </table>
       <div class="meta" style="margin-top:10px">二代仿真模式工具：qq_get_prompt / qq_get_unread_messages / qq_get_recent_messages / qq_social_state / qq_send_burst / qq_send_message / qq_wait_for_messages / qq_set_wake_config / qq_mark_read / qq_memory_* / qq_slang_query / qq_slang_submit 等。</div>
-    </section>
+</section>
 <section id="section-whitelist" data-page="access" class="card span-all">
       <h2>白名单 / 管理员</h2>
       <label>允许的群号（逗号分隔）</label>
@@ -4709,6 +4773,7 @@ const consolePages = {
   operations: ['调试与运维', '让桥接，始终井然有序。', '测试消息、引导 AI，或维护桥接进程与会话工作区。'],
   models: ['模型管理', '为对话选择合适的模型。', '从 DSH 模型目录选择 provider、模型与思考强度。'],
   plugins: ['插件系统', '让桥接，按你的方式生长。', '查看桥接进程侧已经加载了哪些插件、它们注册了哪些斜杠命令与钩子，以及有没有插件加载失败。'],
+  qzone: ['QQ空间', '让说说，自己长出来。', '设定发表时段与条数，文案由模型现写、配图从表情包库或网络挑；到点自动发到 QQ 空间。'],
   reference: ['工具参考', '每一种能力，都清晰可见。', '查看桥接提供给 DSH 的 MCP 工具与用途。']
 };
 let currentConsolePage = 'overview';
@@ -4740,6 +4805,7 @@ function setConsolePage(page, { updateHash = true, focus = false, target = '' } 
   if (page === 'social-v2' && typeof loadVoiceLibrary === 'function') loadVoiceLibrary();
   // 插件状态只在进页时读一次：它是进程启动时的快照，轮询没有意义。
   if (page === 'plugins' && typeof refreshPlugins === 'function') refreshPlugins();
+  if (page === 'qzone' && typeof refreshQzone === 'function') refreshQzone();
   if (page === 'models' && typeof refreshModels === 'function') refreshModels();
   if (focus) {
     document.getElementById('mainContent').focus({ preventScroll: true });
@@ -5494,6 +5560,117 @@ async function reloadPlugin(name) {
 }
 
 // ── 插件页：读桥接进程里的真实插件清单 ──
+// ── QQ空间（qzone-autopost 插件）──────────────────────────────────────────
+let qzoneSnapshot = null;
+function qzoneSlotText(iso) {
+  if (!iso) return '';
+  try {
+    return new Date(iso).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Shanghai' });
+  } catch { return String(iso); }
+}
+function qzoneFill(snapshot) {
+  qzoneSnapshot = snapshot;
+  const cfg = snapshot?.config || {};
+  const set = (id, value) => { const el = document.getElementById(id); if (el) el.value = value; };
+  set('qzoneEnabled', cfg.enabled ? 'on' : 'off');
+  set('qzoneDailyMax', cfg.dailyMax ?? 3);
+  set('qzoneStartHour', cfg.startHour ?? 9);
+  set('qzoneEndHour', cfg.endHour ?? 23);
+  set('qzoneGap', cfg.minGapMin ?? 90);
+  set('qzoneVisibility', cfg.visibility || 'public');
+  set('qzoneImageMode', cfg.imageMode || 'auto');
+  set('qzoneImageProb', cfg.imageProb ?? 0.7);
+  set('qzoneProvider', cfg.provider || '');
+  set('qzoneModel', cfg.model || '');
+  set('qzonePersona', cfg.persona || '');
+  set('qzoneTopics', Array.isArray(cfg.topics) ? cfg.topics.join('\n') : '');
+  const login = snapshot?.login || {};
+  const today = snapshot?.today || {};
+  const line = document.getElementById('qzoneStatusLine');
+  if (line) {
+    line.textContent = [
+      login.ok ? `已登录 QQ ${login.uin}` : `未登录（${login.message || '未知'}）`,
+      `今天已发 ${today.posted ?? 0} 条`,
+      today.next ? `下一次 ${qzoneSlotText(today.next)}` : '今天没有待发时间点'
+    ].join(' ｜ ');
+    line.className = 'meta' + (login.ok ? '' : ' err');
+  }
+  const todayEl = document.getElementById('qzoneToday');
+  if (todayEl) {
+    const planned = Array.isArray(today.planned) ? today.planned : [];
+    todayEl.textContent = planned.length
+      ? planned.map(slot => `${qzoneSlotText(slot.iso)}${slot.done ? ' ✓' : ''}`).join('、')
+      : '今天还没有排时间点（点「重排今天」）';
+  }
+  const logEl = document.getElementById('qzoneLog');
+  if (logEl) {
+    const rows = Array.isArray(snapshot?.log) ? snapshot.log : [];
+    logEl.innerHTML = rows.length
+      ? '<table><thead><tr><th>时间</th><th>结果</th><th>内容</th></tr></thead><tbody>' + rows.slice().reverse().map(row => {
+          const when = String(row.at || '').slice(5, 16).replace('T', ' ');
+          const outcome = row.event === 'post' ? (row.ok ? '✓ 已发' : '✗ 失败') : (row.event === 'plan' ? '· 排期' : `· ${esc(row.event)}`);
+          const body = row.event === 'post' ? (row.content || row.message || '') : (row.message || '');
+          return `<tr><td class="num">${esc(when)}</td><td>${esc(outcome)}</td><td>${esc(String(body).slice(0, 120))}</td></tr>`;
+        }).join('') + '</tbody></table>'
+      : '<span class="meta">还没有记录</span>';
+  }
+}
+async function refreshQzone() {
+  const line = document.getElementById('qzoneStatusLine');
+  if (line) { line.textContent = '正在读取…'; line.className = 'meta'; }
+  try {
+    const r = await api('/api/qzone/state');
+    if (!r || r.ok !== true) {
+      if (line) { line.textContent = r?.error || '读取失败'; line.className = 'meta err'; }
+      return;
+    }
+    qzoneFill(r);
+  } catch (error) {
+    if (line) { line.textContent = '读取失败：' + (error?.message || error); line.className = 'meta err'; }
+  }
+}
+function qzoneFormValues() {
+  const val = (id) => document.getElementById(id)?.value ?? '';
+  const num = (id, fallback) => { const n = Number(val(id)); return Number.isFinite(n) ? n : fallback; };
+  return {
+    enabled: val('qzoneEnabled') === 'on',
+    dailyMax: Math.round(num('qzoneDailyMax', 3)),
+    startHour: Math.round(num('qzoneStartHour', 9)),
+    endHour: Math.round(num('qzoneEndHour', 23)),
+    minGapMin: Math.round(num('qzoneGap', 90)),
+    visibility: val('qzoneVisibility') || 'public',
+    imageMode: val('qzoneImageMode') || 'auto',
+    imageProb: num('qzoneImageProb', 0.7),
+    provider: String(val('qzoneProvider') || '').trim(),
+    model: String(val('qzoneModel') || '').trim(),
+    persona: String(val('qzonePersona') || ''),
+    topics: String(val('qzoneTopics') || '').split('\n').map(s => s.trim()).filter(Boolean)
+  };
+}
+async function qzoneAction(action, label) {
+  const msg = document.getElementById('qzoneMsg');
+  if (msg) msg.textContent = `${label}…`;
+  try {
+    const body = action === 'config' ? qzoneFormValues() : {};
+    const r = await api(`/api/qzone/${action}`, 'POST', body);
+    if (r && r.ok === true) {
+      const runFailed = action === 'run' && r.result && r.result.ok === false;
+      if (r.config) qzoneFill(r);
+      else if (r.login || r.today) qzoneFill(r);
+      if (msg) {
+        msg.textContent = runFailed ? `發表失敗：${r.result.message || '未知錯誤'}` : `${label}好了`;
+        msg.className = runFailed ? 'meta err' : 'meta';
+      }
+      if (runFailed) return;
+    } else {
+      if (msg) { msg.textContent = `${label}失败：${r?.error || r?.message || '未知错误'}`; msg.className = 'meta err'; return; }
+    }
+    if (msg) msg.className = 'meta';
+    await refreshQzone();
+  } catch (error) {
+    if (msg) { msg.textContent = `${label}失败：${error?.message || error}`; msg.className = 'meta err'; }
+  }
+}
 async function refreshPlugins() {
   const table = document.getElementById('pluginsTable');
   if (!table) return;
@@ -5558,6 +5735,18 @@ async function refreshPlugins() {
 document.getElementById('pluginsRefreshBtn')?.addEventListener('click', () => {
   refreshPlugins();
   showConsoleToast('插件状态已刷新');
+});
+// QQ空间页：保存 / 重排 / 立刻发
+document.getElementById('qzoneRefreshBtn')?.addEventListener('click', () => {
+  refreshQzone();
+  showConsoleToast('QQ空间状态已刷新');
+});
+document.getElementById('qzoneSaveBtn')?.addEventListener('click', () => qzoneAction('config', '保存'));
+document.getElementById('qzonePlanBtn')?.addEventListener('click', () => qzoneAction('plan', '重排今天'));
+document.getElementById('qzoneRunBtn')?.addEventListener('click', async () => {
+  const msg = document.getElementById('qzoneMsg');
+  if (msg) { msg.textContent = '正在发一条…（模型写文案 + 配图，可能要几十秒）'; msg.className = 'meta'; }
+  await qzoneAction('run', '发表');
 });
 document.getElementById('pluginsTable')?.addEventListener('click', async (event) => {
   const target = event.target instanceof Element ? event.target : null;

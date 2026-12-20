@@ -281,7 +281,7 @@ export function planAnimation(info, limits = {}) {
  * 为什么不用管道：受限沙箱里 `spawn` + stdio:'pipe' 会直接 EPERM（voice-core.js 开头有同样记录）。
  * 代价是拿不到 ffmpeg 的 stderr —— 所以调用方只报「退出码 + 动作名」，不假装能诊断具体原因。
  */
-function runFfmpeg(ffmpeg, args, { timeoutMs = MEDIA_DEFAULTS.timeoutMs } = {}) {
+export function runFfmpeg(ffmpeg, args, { timeoutMs = MEDIA_DEFAULTS.timeoutMs } = {}) {
   return new Promise((resolve) => {
     let child;
     try {
@@ -311,13 +311,13 @@ function runFfmpeg(ffmpeg, args, { timeoutMs = MEDIA_DEFAULTS.timeoutMs } = {}) 
   });
 }
 
-function makeTempWorkspace(tmpDir) {
+export function makeTempWorkspace(tmpDir) {
   const base = tmpDir ? path.resolve(tmpDir) : os.tmpdir();
   fs.mkdirSync(base, { recursive: true });
   return fs.mkdtempSync(path.join(base, 'qqb-media-'));
 }
 
-function cleanupWorkspace(dir) {
+export function cleanupWorkspace(dir) {
   try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
 }
 
@@ -326,7 +326,7 @@ function pickOutputExt(info) {
   return info?.alpha ? '.png' : '.jpg';
 }
 
-function readIfExists(file) {
+export function readIfExists(file) {
   try {
     const stat = fs.statSync(file);
     if (!stat.isFile() || stat.size === 0) return null;

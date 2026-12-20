@@ -383,6 +383,19 @@ const TOOL_CONFIG_FLAGS = {
   qq_set_sticker_remark: 'setStickerRemark',
 };
 const disabledTools = [];
+// 模型偶尔把消息数组序列化成 JSON 字符串，且数组元素是 {text:'...'} 这类内容块
+// 对象（而非纯文本）。旧写法 map(String) 会把对象变成字面量 "[object Object]"
+// 并被原样发进 QQ、记进 recentMessages（见 state/social-v2.json 的历史污染记录）。
+// 统一提取文本，对象兜底 JSON.stringify，绝不再产出 "[object Object]"。
+const toMessageTexts = (value) => {
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object') {
+    const t = value.text ?? value.message ?? value.content;
+    if (typeof t === 'string') return t;
+    try { return JSON.stringify(value); } catch { return String(value); }
+  }
+  return String(value ?? '');
+};
 // 别名必须同时出现在 schema 与规范化入口中，否则 Zod 会先把它丢弃。
 // 只兼容已有的等价参数，不把消息里的空格解释成分条。
 const TOOL_ARGUMENT_ALIASES = {
@@ -825,14 +838,14 @@ server.tool(
         if (trimmed.startsWith('[')) {
           try {
             const parsed = JSON.parse(trimmed);
-            if (Array.isArray(parsed)) finalMessages = parsed.map(String);
+            if (Array.isArray(parsed)) finalMessages = parsed.map(toMessageTexts);
           } catch {}
         } else if (trimmed.startsWith('"')) {
           // 兼容模型把单条消息序列化成 JSON 字符串的情况，例如 "\"你好\"" → "你好"。
           try {
             const parsed = JSON.parse(trimmed);
             if (typeof parsed === 'string') finalMessages = parsed;
-            else if (Array.isArray(parsed)) finalMessages = parsed.map(String);
+            else if (Array.isArray(parsed)) finalMessages = parsed.map(toMessageTexts);
           } catch {}
         }
       }
@@ -871,14 +884,14 @@ server.tool(
         if (trimmed.startsWith('[')) {
           try {
             const parsed = JSON.parse(trimmed);
-            if (Array.isArray(parsed)) finalMessages = parsed.map(String);
+            if (Array.isArray(parsed)) finalMessages = parsed.map(toMessageTexts);
           } catch {}
         } else if (trimmed.startsWith('"')) {
           // 兼容模型把单条消息序列化成 JSON 字符串的情况，例如 "\"你好\"" → "你好"。
           try {
             const parsed = JSON.parse(trimmed);
             if (typeof parsed === 'string') finalMessages = parsed;
-            else if (Array.isArray(parsed)) finalMessages = parsed.map(String);
+            else if (Array.isArray(parsed)) finalMessages = parsed.map(toMessageTexts);
           } catch {}
         }
       }
@@ -1167,7 +1180,7 @@ server.tool(
 if (cfg.socialV2?.tools?.getImages !== false) {
   server.tool(
     'qq_get_message_images',
-    '获取指定 QQ 消息中的图片/表情，并直接以图像内容返回给模型（视觉模型可“看懂”）。当消息文本里出现 [图片]、[表情] 或 hasMedia=true 时调用。支持一条消息里的多张图片/表情；二代模式下必须携带会话令牌。**动图（GIF/动态表情）会被桥接抽帧拼成多格图再给你**：说明里会写「动图 N 帧/…s，已抽 X 帧拼成 A×B 网格，行优先 左上→右下」——按格子顺序理解动作即可，不要把它当成一张九宫格照片；没有这类说明就是静态图。体积过大的图会被自动缩放/重编码，说明里会给出原始尺寸与体积；如果真的压不到可用体积，返回里会直接写明原因（例如「超过上限」），此时如实告诉对方你看不到，不要编造画面。',
+    '获取指定 QQ 消息中的图片/表情/视频，并直接以图像内容返回给模型（视觉模型可“看懂”）。当消息文本里出现 [图片]、[表情]、[视频] 或 hasMedia=true 时调用。支持一条消息里的多张图片/表情；视频会用本机 ffmpeg 抽帧拼成一张网格图再给模型。二代模式下必须携带会话令牌。**动图（GIF/动态表情）会被桥接抽帧拼成多格图再给你**：说明里会写「动图 N 帧/…s，已抽 X 帧拼成 A×B 网格，行优先 左上→右下」——按格子顺序理解动作即可，不要把它当成一张九宫格照片；没有这类说明就是静态图。**视频同理**：说明里会写「视频 WxH Ns，已抽 X 帧拼成 A×B 网格」，按格子顺序理解动作/画面变化；视频抽帧失败时会退化成封面图，说明里会注明。体积过大的图会被自动缩放/重编码，说明里会给出原始尺寸与体积；如果真的压不到可用体积，返回里会直接写明原因（例如「超过上限」），此时如实告诉对方你看不到，不要编造画面。',
     {
       key: z.string().describe('会话 key，格式 group:群号 或 private:QQ号'),
       messageId: z.union([z.number(), z.string()]).describe('要查看的消息 id（QQ 消息 id 可为负数；二代也可用本地 seq）'),
@@ -1186,12 +1199,14 @@ if (cfg.socialV2?.tools?.getImages !== false) {
         }
         const content = [];
         const textParts = [];
+        // 三期新增 video：视频抽帧网格也以 image 类型返回，标签写作「视频」。
+        const kindLabel = (kind) => (kind === 'face' ? '表情' : kind === 'video' ? '视频' : '图片');
         for (const img of images) {
           if (img?.data && img?.mimeType) {
-            textParts.push(`[${img.kind === 'face' ? '表情' : '图片'}${img.index ?? ''}${img.text ? ' ' + img.text : ''}]`);
+            textParts.push(`[${kindLabel(img.kind)}${img.index ?? ''}${img.text ? ' ' + img.text : ''}]`);
             content.push({ type: 'image', mimeType: img.mimeType, data: img.data });
           } else {
-            textParts.push(`[${img.kind === 'face' ? '表情' : '图片'}${img.index ?? ''}${img.text ? ' ' + img.text : '（获取失败）'}]`);
+            textParts.push(`[${kindLabel(img.kind)}${img.index ?? ''}${img.text ? ' ' + img.text : '（获取失败）'}]`);
           }
         }
         if (textParts.length) {

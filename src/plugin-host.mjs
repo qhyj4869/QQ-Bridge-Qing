@@ -105,6 +105,7 @@ export function createPluginHost({ root, stateDir, config, logger }) {
 
   let sendImpl = null;           // 由 bridge.js 注入：sendToQQ
   let voiceImpl = null;          // 由 bridge.js 注入：语音发送通道（sendVoiceV2 + 限速/闸门）
+  let botImpl = null;            // 由 bridge.js 注入：OneBot API/WebSocket 客户端
   let closed = false;
 
   // ── 事件 ──────────────────────────────────────────────────────────────
@@ -256,10 +257,18 @@ export function createPluginHost({ root, stateDir, config, logger }) {
       /** 插件私有持久化存储（state/plugins/<name>.json），同步读写。 */
       store: makeStore(name),
 
+      /** OneBot 客户端（用于插件监听 request 事件并调用 QQ API）。 */
+      get bot() {
+        return botImpl;
+      },
+
       /** 注入的只读桥接信息 */
       get bridge() {
         return {
           ownerQQ: config?.ownerQQ ?? '',
+          ownerQQs: Array.isArray(config?.ownerQQs)
+            ? [...config.ownerQQs]
+            : (Array.isArray(config?.ownerQQ) ? [...config.ownerQQ] : (config?.ownerQQ ? [config.ownerQQ] : [])), 
           consolePort: config?.consolePort ?? null,
           pluginsDir
         };
@@ -682,6 +691,8 @@ export function createPluginHost({ root, stateDir, config, logger }) {
     matchCommand,
     /** 注入发送通道（bridge.js 传 sendToQQ） */
     setSender(fn) { sendImpl = fn; },
+    /** 注入 OneBot 客户端，插件可订阅请求事件并调用 API。 */
+    setBot(bot) { botImpl = bot ?? null; },
     /** 注入语音通道（bridge.js 传「限速 + 闸门 + sendVoiceV2」的包装） */
     setVoiceSender(fn) { voiceImpl = fn; },
     hasIncomingFilters: () => incomingFilters.length > 0,

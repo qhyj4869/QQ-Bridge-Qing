@@ -15,6 +15,7 @@ import * as sensitive from '../src/sensitive.js';
 import * as wait from '../src/v2-wait.js';
 import * as safeFetch from '../src/safe-fetch.js';
 import * as mediaNormalize from '../src/media-normalize.js';
+import * as videoNormalize from '../src/video-normalize.js';
 import * as forward from '../src/forward.js';
 import * as slang from '../src/slang-learner.js';
 import * as sticker from '../src/sticker-lib.js';
@@ -187,6 +188,8 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     initialPrompts, initialPromptMaxChars,
     extractMediaFromSegments, segmentsToText, fetchOneBotImage, fetchMediaData, resolveMediaList,
     emojiCdnCandidates, getImageDimensions, acceptImageBuffer, MAX_MEDIA_BYTES, bot,
+    mediaHintFor,
+    acceptVideoBuffer, fetchOneBotVideo, fetchVideoThumb, toModelVideo, videoMediaLimits, MAX_VIDEO_BYTES,
     isConversationBusyV2, v2TurnStartAt, turnLeaseNoted, TURN_BUSY_LEASE_MS,
     settingFromDshNamespace, selfIdentityTextV2, buildWakeReminderPromptV2,
     getMode() { return currentMode; },
@@ -230,6 +233,12 @@ export async function bridgeHarness({ config = {}, savedState, files = {}, globa
     sniffImage: mediaNormalize.sniffImage,
     planNormalization: mediaNormalize.planNormalization,
     planAnimation: mediaNormalize.planAnimation,
+    // 视频抽帧（三期）：bridge.js 顶部 import 了 video-normalize，VM 里必须同名可见，
+    // 否则任何经过 acceptVideoBuffer / normalizeVideoForModel 的用例都会 ReferenceError。
+    ...videoNormalize,
+    sniffVideo: videoNormalize.sniffVideo,
+    planVideoGrid: videoNormalize.planVideoGrid,
+    normalizeVideoForModel: videoNormalize.normalizeVideoForModel,
     // ACL 收紧会 spawn icacls 去改**真实**文件系统；测试不该做这件事（同理见下面的
     // cleanupTemp / processAudioVolume 桩）。桩成成功，让 hardenStateDirAcl 走正常分支。
     hardenDir: () => ({ ok: true, detail: 'stub' }),
