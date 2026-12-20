@@ -1,15 +1,16 @@
-# qq-bridge
+# qq-bridge（QQ-Bridge-Qing）
 
-> [!IMPORTANT]
-> **本项目已于11/18归档。**
+> [!NOTE]
+> **本仓库是 [Derpyu520/qq-bridge](https://github.com/Derpyu520/qq-bridge) v0.2.2-final（2026-11-18 归档，只读）的个人自改版。**
 >
-> 上游 SnowLuma 已停止公开服务，相关运行时不再提供；本项目因此停止维护并已归档（仓库只读）。现有部署可能继续运行至不兼容为止，但不再提供新安装支持、兼容性适配或安全更新。详见 [SUNSET.md](SUNSET.md) 与 [归档公告](https://github.com/Derpyu520/qq-bridge/issues/180)。
+> 原项目已停止维护（上游 SnowLuma 停止公开服务），本仓库在其最终版基础上继续做本地改动与自用维护，非商业用途，保留原 LICENSE / NOTICE 与版权声明。
+> 原项目的归档说明见 [SUNSET.md](SUNSET.md)。
 
-[English](README.en.md) · [安装指南](docs/guides/DSH_SETUP.md) · [问题反馈](https://github.com/Derpyu520/qq-bridge/issues)
+[English](README.en.md) · [安装指南](docs/guides/DSH_SETUP.md) · [问题反馈](https://github.com/qhyj4869/QQ-Bridge-Qing/issues)
 
 qq-bridge 是一个本地消息桥接工具，在 SnowLuma 提供的 **OneBot v11 接口**与 [DeepSeek Harness（DSH）](https://github.com/deepseek-ai/deepseek-harness) 之间转发消息事件和 AI 回复。
 
-最终版本：`v0.2.2-final`（GitHub release，仓库已归档），适配目标为 DSH `0.2.2-rc.1`。
+基线版本：`v0.2.2-final`（来自已归档的上游），适配目标为 DSH `0.2.2-rc.1`；本仓库在其上叠加本地改动。
 
 > [!IMPORTANT]
 > **qq-bridge 是独立维护的第三方工具，不是 SnowLuma 的子项目，也不隶属于 SnowLuma、DeepSeek 或腾讯 / QQ。**
